@@ -1,2 +1,2 @@
-# git-test
-git project
+# devops-ai-toolkit
+AI project
