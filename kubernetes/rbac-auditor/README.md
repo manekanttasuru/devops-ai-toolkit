@@ -1,6 +1,6 @@
 # K3 — Kubernetes RBAC Auditor
 
-Fetches all ClusterRoles, Roles, RoleBindings, ClusterRoleBindings, and ServiceAccounts. Maps every subject to its effective permissions and uses AI to flag dangerous configurations and privilege escalation paths.
+Fetches all RBAC resources, maps every subject to its effective permissions, detects unused service accounts, and uses AI to flag dangerous configurations with a severity summary table.
 
 ## Architecture
 
@@ -8,38 +8,20 @@ Fetches all ClusterRoles, Roles, RoleBindings, ClusterRoleBindings, and ServiceA
 ┌──────────────────────────────────────────────────────────┐
 │                   RBAC Auditor                           │
 │                                                          │
-│  kubectl get clusterroles ──┐                            │
+│  kubectl get clusterroles ──┐  [retry ×3 each]          │
 │  kubectl get roles ─────────┤                            │
-│  kubectl get clusterrolebindings ──┤  build permissions  │
-│  kubectl get rolebindings ──┤      map per subject       │
+│  kubectl get clusterrolebindings ──┤  permissions map    │
+│  kubectl get rolebindings ──┤                            │
 │  kubectl get serviceaccounts ──┘                         │
 │       │                                                  │
-│       ▼                                                  │
-│  Permission summarizer ──► compact text representation   │
+│  kubectl get pods ──► SA → pod usage map                 │
+│    (detects unused service accounts)                     │
 │       │                                                  │
 │       ▼                                                  │
-│  Groq LLaMA 3.3-70b ──► CRITICAL/HIGH/MEDIUM/LOW findings│
+│  Groq LLaMA 3.3-70b ──► CRITICAL/HIGH/MEDIUM/LOW        │
 │                          + exact kubectl/YAML fixes       │
+│                          + SUMMARY TABLE                  │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Example Output
-
-```
-FINDING 1 — CRITICAL
-Subject: ServiceAccount/ci-runner (namespace: ci)
-Permission: ClusterRole/cluster-admin via ClusterRoleBinding/ci-admin
-Risk: CI service account has unrestricted cluster-wide admin access.
-     Compromise of CI pipeline = full cluster takeover.
-Fix:
-  kubectl delete clusterrolebinding ci-admin
-  # Apply scoped role instead:
-  kubectl create rolebinding ci-deploy --clusterrole=edit --serviceaccount=ci:ci-runner -n production
-
-FINDING 2 — HIGH
-Subject: ServiceAccount/monitoring (namespace: monitoring)
-Permission: get/list/watch on secrets (all namespaces)
-Risk: Can read all secrets including TLS certs and database passwords.
 ```
 
 ## Setup
@@ -52,9 +34,27 @@ pip install -r ../../shared/requirements.txt
 ## Usage
 
 ```bash
+# Audit entire cluster
 python main.py
+
+# Scope to one namespace
+python main.py --namespace production
+python main.py -n ci
+
+# Preview without AI calls
+python main.py --dry-run
+
+# Save report
 python main.py --output rbac-audit.md
 ```
+
+## Flags
+
+| Flag | Description |
+|---|---|
+| `--namespace / -n` | Scope audit to a specific namespace |
+| `--dry-run` | Show what would be audited without running AI |
+| `--output` | Save report as `.md` or `.html` |
 
 ## Required Environment Variables
 
@@ -62,7 +62,10 @@ python main.py --output rbac-audit.md
 |---|---|
 | `GROQ_API_KEY` | Groq API key |
 
-## Prerequisites
+## What's New
 
-- `kubectl` configured with cluster access
-- RBAC permissions: `get`/`list` on roles, rolebindings, clusterroles, clusterrolebindings, serviceaccounts
+- **`--namespace` flag**: scope audit to a single namespace
+- **Unused SA detection**: cross-references pod specs to find SAs with no workload
+- **Severity summary table**: visual bar chart of CRITICAL/HIGH/MEDIUM/LOW counts
+- **Retry logic** on all kubectl calls
+- **Proper logging** with timestamps
