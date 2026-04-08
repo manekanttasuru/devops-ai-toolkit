@@ -1,6 +1,6 @@
 # A4 — AWS Unused Resource Hunter
 
-Scans for stopped EC2 instances, unattached EBS volumes, unassociated Elastic IPs, load balancers with no targets, and idle RDS instances. Estimates monthly cost waste and generates prioritized cleanup commands.
+Scans for stopped EC2, unattached EBS, idle RDS, empty load balancers, and unused EIPs. Flags untagged resources, prints a total waste summary, and exports findings as CSV.
 
 ## Architecture
 
@@ -8,40 +8,23 @@ Scans for stopped EC2 instances, unattached EBS volumes, unassociated Elastic IP
 ┌──────────────────────────────────────────────────────────┐
 │              Unused Resource Hunter                      │
 │                                                          │
-│  boto3 EC2:                                              │
-│    describe_instances(stopped) ─────────────────┐        │
-│    describe_volumes(available) ─────────────────┤        │
-│    describe_addresses(unassociated) ─────────────┤  scan  │
-│  boto3 ELBv2:                                   │        │
-│    describe_load_balancers → target health ──────┤        │
-│  boto3 RDS + CloudWatch:                        │        │
-│    DatabaseConnections metric (7d avg=0) ────────┘        │
+│  validate_credentials() + [spinner] per scan type        │
 │       │                                                  │
 │       ▼                                                  │
-│  Cost estimation (hardcoded rates per resource type)     │
+│  Per resource:                                           │
+│    - Check missing tags: Name / Environment / Owner      │
+│    - Apply --min-age filter (default: 7 days)            │
+│    - Estimate monthly cost                               │
+│    - Generate safe deletion command                      │
+│       │                                                  │
+│       ▼                                                  │
+│  Sort by est_monthly_cost desc                           │
+│  Print: TOTAL ESTIMATED MONTHLY WASTE: $X.XX            │
 │       │                                                  │
 │       ▼                                                  │
 │  Groq LLaMA 3.3-70b ──► prioritized cleanup plan        │
-│                          + safe deletion commands         │
+│  Optional: --export findings.csv                         │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Example Output
-
-```
-[*] AWS Unused Resource Hunter | Region: us-east-1
-
-[1/5] Scanning for stopped EC2 instances...
-      Found 3
-[2/5] Scanning for unattached EBS volumes...
-      Found 7 (total: 340 GB unattached)
-
-PRIORITY CLEANUP LIST:
-1. [EBS_UNATTACHED] vol-0abc123 (340 GB gp2) — $34.00/mo
-   SAFE TO DELETE: No snapshots, tagged as test environment
-   aws ec2 delete-volume --volume-id vol-0abc123
-
-TOTAL ESTIMATED MONTHLY SAVINGS: $127.42
 ```
 
 ## Setup
@@ -55,31 +38,48 @@ pip install -r ../../shared/requirements.txt
 
 ```bash
 python main.py
+python main.py --min-age 30
+python main.py --profile prod-readonly --region eu-west-1
+python main.py --export findings.csv
 python main.py --output cleanup-report.md
+python main.py --export findings.csv --output report.md
 ```
 
-## Required Environment Variables
+## Flags
 
-| Variable | Description |
+| Flag | Description |
 |---|---|
-| `GROQ_API_KEY` | Groq API key |
-| `AWS_REGION` | AWS region |
-| `AWS_ACCESS_KEY_ID` | AWS credentials |
-| `AWS_SECRET_ACCESS_KEY` | AWS credentials |
+| `--min-age N` | Only flag resources older than N days (default: 7) |
+| `--export FILE` | Export findings to CSV |
+| `--profile` | AWS named profile |
+| `--region` | AWS region override |
+| `--output` | Save report as `.md` or `.html` |
+
+## CSV Export Format
+
+```
+type,id,name,detail,est_monthly_cost,missing_tags,delete_cmd
+EBS_UNATTACHED,vol-0abc123,data-backup,200 GB gp2,20.00,Environment Owner,aws ec2 delete-volume ...
+```
 
 ## IAM Permissions Required
 
 ```json
 {
-  "Effect": "Allow",
-  "Action": [
-    "ec2:DescribeInstances", "ec2:DescribeVolumes", "ec2:DescribeAddresses",
-    "elasticloadbalancing:DescribeLoadBalancers",
-    "elasticloadbalancing:DescribeTargetGroups",
-    "elasticloadbalancing:DescribeTargetHealth",
-    "rds:DescribeDBInstances",
-    "cloudwatch:GetMetricStatistics"
-  ],
+  "Action": ["ec2:DescribeInstances","ec2:DescribeVolumes","ec2:DescribeAddresses",
+             "elasticloadbalancing:DescribeLoadBalancers",
+             "elasticloadbalancing:DescribeTargetGroups",
+             "elasticloadbalancing:DescribeTargetHealth",
+             "rds:DescribeDBInstances","cloudwatch:GetMetricStatistics"],
   "Resource": "*"
 }
 ```
+
+## What's New
+
+- **Untagged resource detection**: flags missing Name/Environment/Owner tags
+- **Total waste summary**: `TOTAL ESTIMATED MONTHLY WASTE: $X.XX` at end
+- **`--min-age` flag**: skip recently created resources
+- **Safe deletion commands**: exact CLI per resource type with snapshot-first for RDS
+- **`--export` flag**: save findings as CSV for ticketing/spreadsheets
+- **`--profile` flag**, credential validation at startup, progress spinners
