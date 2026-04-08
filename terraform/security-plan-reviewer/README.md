@@ -1,6 +1,6 @@
 # T1 — Terraform Security Plan Reviewer
 
-Accepts a `terraform plan` output file (or runs `terraform plan` automatically) and uses AI to identify security misconfigurations with exact HCL fixes.
+Parses `terraform plan` output for hardcoded secrets, encryption gaps, deletion protection issues, and open network rules. Prints a PASS/FAIL summary table and supports JSON output.
 
 ## Architecture
 
@@ -8,37 +8,24 @@ Accepts a `terraform plan` output file (or runs `terraform plan` automatically) 
 ┌──────────────────────────────────────────────────────────┐
 │           Security Plan Reviewer                         │
 │                                                          │
-│  --plan plan.txt  OR  terraform plan -no-color           │
+│  check_terraform_binary() ──► helpful error if missing   │
+│  --plan file  OR  terraform plan -no-color               │
 │       │                                                  │
 │       ▼                                                  │
-│  Pattern scanner:                                        │
-│    - 0.0.0.0/0 cidr_blocks                              │
-│    - publicly_accessible = true                          │
-│    - storage_encrypted = false                           │
-│    - Action: * (IAM wildcard)                            │
-│    - acl = "public-read"                                 │
-│    - protocol = "-1" (all traffic)                       │
+│  Pattern scanner (22 checks):                            │
+│    Secrets: password/secret/api_key/AWS_KEY hardcoded    │
+│    Network: 0.0.0.0/0, publicly_accessible               │
+│    Encryption: storage_encrypted=false, encrypted=false  │
+│    Protection: deletion_protection=false                 │
+│    IAM: Action:*, Resource:*, public ACLs                │
 │       │                                                  │
 │       ▼                                                  │
-│  Groq LLaMA 3.3-70b ──► CRITICAL/HIGH/MEDIUM/LOW        │
-│                          + exact Terraform HCL fixes      │
+│  --severity filter  OR  --format json                    │
+│       │                                                  │
+│       ▼                                                  │
+│  Groq LLaMA 3.3-70b ──► HCL fixes per finding           │
+│  PASS/FAIL summary table + compliance %                  │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Example Output
-
-```
-SEVERITY: CRITICAL
-RESOURCE: aws_security_group.web.ingress
-RISK: SSH port 22 is open to the entire internet (0.0.0.0/0).
-      Any IP address can attempt to connect to your instances.
-HCL FIX:
-  ingress {
-    from_port   = 22
-    to_port     = 22
-    protocol    = "tcp"
-    cidr_blocks = ["10.0.0.0/8"]  # restrict to internal network
-  }
 ```
 
 ## Setup
@@ -51,20 +38,39 @@ pip install -r ../../shared/requirements.txt
 ## Usage
 
 ```bash
-# From a saved plan file
+# From saved plan
 terraform plan -no-color > plan.txt
 python main.py --plan plan.txt
 
-# Auto-run terraform plan (requires terraform in PATH)
+# Auto-run terraform plan
 python main.py
+
+# Filter by severity
+python main.py --plan plan.txt --severity HIGH
+
+# JSON output (for CI pipelines)
+python main.py --plan plan.txt --format json
 
 # Save report
 python main.py --plan plan.txt --output security-review.md
 ```
 
-## Required Environment Variables
+## Flags
 
-| Variable | Description |
+| Flag | Description |
 |---|---|
-| `GROQ_API_KEY` | Groq API key |
-| `AWS_*` | AWS credentials (only if running plan automatically) |
+| `--plan` | Path to terraform plan output file |
+| `--severity` | Filter to CRITICAL / HIGH / MEDIUM / LOW and above |
+| `--format` | `text` (default) or `json` |
+| `--output` | Save report as `.md` or `.html` |
+
+## What's New
+
+- **Hardcoded secret detection**: passwords, API keys, AWS access keys, private keys
+- **Deletion protection check**: `deletion_protection = false` on RDS, LBs
+- **Unencrypted resource checks**: EBS (`encrypted = false`), RDS (`storage_encrypted = false`)
+- **PASS/FAIL summary table**: total checks run vs issues found + % score
+- **`--severity` flag**: filter output to CRITICAL/HIGH/MEDIUM/LOW
+- **`--format json` flag**: structured output for CI integration
+- **Terraform binary detection** at startup
+- **Execution time** shown at end

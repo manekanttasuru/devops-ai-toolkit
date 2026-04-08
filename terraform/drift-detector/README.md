@@ -1,6 +1,6 @@
 # T2 — Terraform Drift Detector
 
-Runs `terraform plan` and identifies unexpected infrastructure changes. Classifies each drift as intentional, accidental, or concerning. Provides exact `terraform import` or revert commands.
+Runs `terraform plan`, classifies each drifted resource as INTENTIONAL/ACCIDENTAL/CONCERNING/UNKNOWN, provides a per-resource recommendation (`terraform import`, `terraform apply`, or `investigate first`), and prints a drift summary.
 
 ## Architecture
 
@@ -8,38 +8,25 @@ Runs `terraform plan` and identifies unexpected infrastructure changes. Classifi
 ┌──────────────────────────────────────────────────────────┐
 │                Drift Detector                            │
 │                                                          │
+│  check_terraform_binary() ──► error if missing           │
 │  terraform plan -no-color -refresh=true                  │
 │       │                                                  │
 │       ▼                                                  │
-│  Parse changed resources:                                │
-│    - "will be updated in-place"                         │
-│    - "must be replaced"                                  │
-│    - "will be destroyed"                                 │
+│  Per changed resource:                                   │
+│    - Security patterns → CONCERNING                      │
+│    - Tag-only patterns → INTENTIONAL                     │
+│    - Destruction → CONCERNING                            │
+│    - Other changes → UNKNOWN                             │
+│  --ignore-tags → skip tag-only drift                     │
 │       │                                                  │
 │       ▼                                                  │
-│  Classify drift type:                                    │
-│    configuration / tag / security / deletion             │
+│  Timestamp per resource (detected_at ISO8601)            │
+│  Recommendation + exact command per resource             │
 │       │                                                  │
 │       ▼                                                  │
-│  Groq LLaMA 3.3-70b ──► INTENTIONAL / ACCIDENTAL /     │
-│                          CONCERNING + fix commands        │
+│  Groq LLaMA 3.3-70b ──► deeper classification           │
+│  Drift summary: X resources, Y need attention            │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Example Output
-
-```
-Drifted Resources (2 found):
-- aws_security_group.web — updated [security drift]
-- aws_instance.api — updated [configuration drift]
-
-DRIFT ANALYSIS:
-aws_security_group.web — CONCERNING
-  What changed: Port 443 ingress CIDR changed from 10.0.0.0/8 to 0.0.0.0/0
-  Risk: HIGH — Security group now exposes HTTPS to the entire internet.
-  This looks like unauthorized manual change. Investigate CloudTrail.
-  Revert:
-    terraform apply -target=aws_security_group.web
 ```
 
 ## Setup
@@ -47,27 +34,43 @@ aws_security_group.web — CONCERNING
 ```bash
 cp config.example.env .env
 pip install -r ../../shared/requirements.txt
-# Must be run inside a Terraform working directory
+# Run from inside a Terraform working directory
 ```
 
 ## Usage
 
 ```bash
-cd /path/to/your/terraform/project
+cd /path/to/terraform/project
 python /path/to/drift-detector/main.py
-python /path/to/drift-detector/main.py --output drift-report.md
+
+# Skip noisy tag-only drift
+python main.py --ignore-tags
+
+# Save report
+python main.py --output drift-report.md
 ```
 
-## Required Environment Variables
+## Flags
 
-| Variable | Description |
+| Flag | Description |
 |---|---|
-| `GROQ_API_KEY` | Groq API key |
-| `AWS_REGION` | AWS region |
-| `AWS_ACCESS_KEY_ID` | AWS credentials |
-| `AWS_SECRET_ACCESS_KEY` | AWS credentials |
+| `--ignore-tags` | Skip tag-only drift (common, usually low risk) |
+| `--output` | Save report as `.md` or `.html` |
 
-## Prerequisites
+## Drift Classifications
 
-- `terraform` in PATH
-- Valid Terraform working directory with initialized state
+| Class | Meaning | Default Recommendation |
+|---|---|---|
+| CONCERNING | Security/IAM/encryption changed | `investigate first` |
+| ACCIDENTAL | Non-security change, likely manual | `terraform apply` |
+| INTENTIONAL | Tag-only change | `terraform apply` |
+| UNKNOWN | Change type unclear | `investigate first` |
+
+## What's New
+
+- **4-way classification**: INTENTIONAL / ACCIDENTAL / CONCERNING / UNKNOWN
+- **Timestamp per resource**: `detected_at` ISO8601 for audit trail
+- **`--ignore-tags` flag**: suppress tag-only drift noise
+- **Per-resource recommendation** + exact command
+- **Drift summary table** with counts per classification
+- **Terraform binary detection**, execution timing

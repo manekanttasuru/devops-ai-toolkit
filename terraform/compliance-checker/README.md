@@ -1,6 +1,6 @@
 # T4 — Terraform Compliance Checker
 
-Reads all `.tf` files recursively and maps resources against CIS, HIPAA, or SOC2 compliance controls. AI assesses each control as PASS/FAIL/PARTIAL with exact remediation Terraform blocks.
+Scans `.tf` files against CIS Benchmark, HIPAA, and SOC2 controls. Produces a per-framework score, flags failing controls with exact HCL remediation, and supports `--framework` filtering.
 
 ## Architecture
 
@@ -8,43 +8,24 @@ Reads all `.tf` files recursively and maps resources against CIS, HIPAA, or SOC2
 ┌──────────────────────────────────────────────────────────┐
 │            Compliance Checker                            │
 │                                                          │
-│  Glob *.tf (recursive) ──► concatenate all TF code       │
+│  validate_hcl_syntax() ──► brace-count pre-check         │
+│  glob *.tf files in --dir                                │
 │       │                                                  │
 │       ▼                                                  │
-│  Pattern pre-check against framework controls:           │
-│    CIS: encryption, logging, network exposure            │
-│    HIPAA: audit, encryption at rest/transit, access      │
-│    SOC2: availability, confidentiality, monitoring        │
+│  Per framework (CIS / HIPAA / SOC2):                     │
+│    pattern match against combined HCL text               │
+│    CIS controls: CIS-2.1.1, CIS-3.1, CIS-4.1 ...        │
+│    HIPAA articles: HIPAA-164.312.a.2.iv ...              │
+│    SOC2 criteria: CC6.1, CC7.2, A1.2 ...                 │
 │       │                                                  │
 │       ▼                                                  │
-│  Groq LLaMA 3.3-70b ──► PASS/FAIL/PARTIAL per control   │
-│                          + remediation HCL blocks         │
+│  --framework filter ──► scope to one framework           │
+│  print_compliance_score() ──► % score + bar chart        │
+│       │                                                  │
+│       ▼                                                  │
+│  Groq LLaMA 3.3-70b ──► HCL remediation per finding     │
+│  Execution time + pass/fail counts per framework         │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Example Output
-
-```
-# Terraform Compliance Check — CIS AWS Foundations Benchmark
-
-Pattern Pre-Check (5/9 controls likely passing):
-✓ [CIS-2.1] S3 encryption enabled
-✗ [CIS-3.1] CloudTrail enabled
-✗ [CIS-5.1] VPC flow logs enabled
-
-AI ANALYSIS:
-[CIS-3.1] FAIL — CloudTrail
-  No aws_cloudtrail resource found in any .tf file.
-  Fix:
-    resource "aws_cloudtrail" "main" {
-      name                          = "main-trail"
-      s3_bucket_name                = aws_s3_bucket.cloudtrail.id
-      include_global_service_events = true
-      is_multi_region_trail         = true
-      enable_log_file_validation    = true
-    }
-
-Compliance Score: 5/9 controls passing
 ```
 
 ## Setup
@@ -57,18 +38,69 @@ pip install -r ../../shared/requirements.txt
 ## Usage
 
 ```bash
-# Check current directory against CIS (default)
+# Scan current directory (all frameworks)
 python main.py
 
-# HIPAA check
-python main.py --framework hipaa --dir /path/to/terraform/
+# Scan specific directory
+python main.py --dir /path/to/terraform/modules
 
-# SOC2 check with report
-python main.py --framework soc2 --output compliance-report.md
+# Filter to one framework
+python main.py --framework cis
+python main.py --framework hipaa
+python main.py --framework soc2
+
+# Save report
+python main.py --output compliance-report.md
+python main.py --output compliance-report.html
 ```
 
-## Required Environment Variables
+## Flags
 
-| Variable | Description |
+| Flag | Description |
 |---|---|
-| `GROQ_API_KEY` | Groq API key |
+| `--dir` | Directory containing `.tf` files (default: `.`) |
+| `--framework` | Filter to `cis`, `hipaa`, or `soc2` |
+| `--output` | Save report as `.md` or `.html` |
+
+## Frameworks and Controls
+
+### CIS Benchmark (15 controls)
+
+| Control ID | Description | Severity |
+|---|---|---|
+| CIS-2.1.1 | S3 bucket logging enabled | HIGH |
+| CIS-2.1.2 | S3 bucket versioning enabled | MEDIUM |
+| CIS-2.3.1 | RDS storage encrypted | HIGH |
+| CIS-3.1 | CloudTrail enabled in all regions | HIGH |
+| CIS-3.2 | CloudTrail log file validation | MEDIUM |
+| CIS-4.1 | No SSH open to 0.0.0.0/0 | CRITICAL |
+| CIS-4.2 | No RDP open to 0.0.0.0/0 | CRITICAL |
+| CIS-4.3 | VPC flow logs enabled | MEDIUM |
+
+### HIPAA (11 controls)
+
+| Control ID | Description |
+|---|---|
+| HIPAA-164.312.a.2.iv | Encryption at rest (RDS, S3, EBS) |
+| HIPAA-164.312.e.2.ii | Encryption in transit |
+| HIPAA-164.312.b | Audit controls / CloudTrail |
+| HIPAA-164.308.a.4 | Access controls — no wildcard IAM |
+
+### SOC2 (11 controls)
+
+| Criteria | Description |
+|---|---|
+| CC6.1 | Logical access controls |
+| CC6.6 | Network security groups |
+| CC7.2 | Monitoring / CloudTrail |
+| A1.2 | Backup and recovery |
+
+## What's New
+
+- **Full CIS control IDs**: `CIS-2.1.1` through `CIS-5.x` with severity ratings
+- **HIPAA article references**: exact `HIPAA-164.312.x` citations
+- **SOC2 Trust Service Criteria**: `CC6.1`, `CC7.2`, `A1.2` etc.
+- **Per-framework scoring**: separate % scores for CIS, HIPAA, SOC2
+- **`--framework` filter**: scope output to one standard
+- **HCL syntax validation**: pre-check before scanning
+- **Execution time** shown at end

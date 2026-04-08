@@ -1,6 +1,6 @@
 # T3 — Terraform State Analyzer
 
-Reads `terraform.tfstate`, identifies orphaned resources, missing standard tags, sensitive values in outputs, and stale resources. AI produces a cleanup and remediation plan.
+Reads `terraform.tfstate`, detects duplicate resource names, sensitive values, empty attributes from incomplete provisioning, resource age estimates, and produces a cleanup plan.
 
 ## Architecture
 
@@ -8,38 +8,23 @@ Reads `terraform.tfstate`, identifies orphaned resources, missing standard tags,
 ┌──────────────────────────────────────────────────────────┐
 │               State Analyzer                             │
 │                                                          │
-│  terraform.tfstate (JSON) ──► parse all resources        │
+│  check_terraform_binary() ──► advisory warning           │
+│  parse terraform.tfstate (JSON)                          │
 │       │                                                  │
 │       ▼                                                  │
-│  Checks:                                                 │
-│    - Missing tags: Name, Environment, Owner              │
-│    - Outputs with sensitive=false but secret-looking     │
-│      values (password, token, key, secret)              │
-│    - Resource type distribution                          │
-│    - State version and backend type                      │
+│  Per resource:                                           │
+│    duplicate name detection ──► flag same name reuse     │
+│    sensitive attr scan ──► password/token/key in attrs   │
+│    regex patterns ──► AWS keys, private keys, tokens     │
+│    empty/null attrs > 3 ──► incomplete provisioning      │
+│    creation timestamp ──► age estimation in days         │
+│  Per output:                                             │
+│    keyword match ──► sensitive=true missing              │
 │       │                                                  │
 │       ▼                                                  │
-│  Groq LLaMA 3.3-70b ──► cleanup plan with               │
-│                          terraform state rm commands      │
+│  --filter aws_instance ──► scope by resource type        │
+│  Groq LLaMA 3.3-70b ──► cleanup plan + state rm cmds    │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Example Output
-
-```
-State Summary:
-  Total resources: 47
-  Missing tags: 12 resources missing Name, Environment, or Owner
-  Sensitive outputs: output.db_password — name contains 'password' but sensitive=false
-
-AI ANALYSIS:
-CRITICAL: output.db_password is exposed in plain text in state.
-  Anyone with state access can read the database password.
-Fix:
-  output "db_password" {
-    value     = aws_db_instance.main.password
-    sensitive = true
-  }
 ```
 
 ## Setup
@@ -54,11 +39,29 @@ pip install -r ../../shared/requirements.txt
 ```bash
 python main.py --state terraform.tfstate
 python main.py --state /path/to/other.tfstate
+python main.py --state terraform.tfstate --filter aws_instance
 python main.py --state terraform.tfstate --output state-report.md
 ```
 
-## Required Environment Variables
+## Flags
 
-| Variable | Description |
+| Flag | Description |
 |---|---|
-| `GROQ_API_KEY` | Groq API key |
+| `--state` | Path to state file (default: `terraform.tfstate`) |
+| `--filter` | Only analyze this resource type (e.g. `aws_instance`) |
+| `--output` | Save report as `.md` or `.html` |
+
+## Sensitive Value Detection
+
+Flags attributes whose name or value matches:
+- Keywords: `password`, `secret`, `key`, `token`, `credential`, `api_key`, `passwd`
+- Patterns: AWS access keys (`AKIA...`), private keys (`-----BEGIN RSA PRIVATE KEY`), GitHub tokens (`ghp_...`)
+
+## What's New
+
+- **Duplicate resource name detection**: same `name` used by multiple resource types
+- **Empty/null attribute check**: >3 null attrs suggests incomplete provisioning
+- **Resource age estimation**: parses `create_time`, `created_at`, `launch_time` etc.
+- **`--filter` flag**: scope analysis to one resource type
+- **Sensitive value scan**: regex patterns for real secrets, not just keyword names
+- **Terraform binary detection** (advisory), execution timing
