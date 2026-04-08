@@ -1,44 +1,30 @@
 # M3 — Grafana Alert Router
 
-Accepts Grafana webhook JSON, classifies alert severity (P1–P4) and owning team (infra/app/data/security), explains the alert in plain English, and routes to Slack if configured.
+Accepts Grafana webhook JSON, classifies alert severity (P1–P4) and owning team, explains in plain English, and routes to Slack. Supports `--dry-run`, color-coded terminal output, escalation timeout warnings, and alert history logging.
 
 ## Architecture
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│              Grafana Alert Router                        │
+│           Alert Router                                   │
 │                                                          │
-│  Grafana webhook ──► cat alert.json | python main.py     │
-│        OR                                                │
-│  python main.py --webhook alert.json                     │
+│  --webhook file  OR  stdin  OR  demo data                │
 │       │                                                  │
 │       ▼                                                  │
-│  Parse: alert name, labels, annotations, state, values   │
+│  parse_grafana_webhook() ──► labels, values, status      │
 │       │                                                  │
 │       ▼                                                  │
-│  Groq LLaMA 3.3-70b ──► JSON output:                    │
-│    severity: P1|P2|P3|P4                                 │
-│    team: infra|app|data|security|on-call                 │
-│    explanation: plain English                            │
-│    first_action: specific next step                      │
+│  Groq LLaMA 3.3-70b ──► severity, team, action, escalate│
 │       │                                                  │
-│       ▼               (optional --slack)                 │
-│  Slack Webhook ──► formatted alert message               │
+│       ▼                                                  │
+│  print_routing_result() ──► color by P1/P2/P3/P4        │
+│  escalation timeout warning if escalate=true             │
+│       │                                                  │
+│       ▼                                                  │
+│  append_alert_history() ──► alerts.log (JSONL)           │
+│  --slack ──► post to SLACK_WEBHOOK_URL                   │
+│  --dry-run ──► classify only, no Slack post              │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Example Output
-
-```json
-{
-  "timestamp": "2025-01-15T14:32:00Z",
-  "alert_title": "High Error Rate - payment-service",
-  "severity": "P1",
-  "team": "app",
-  "explanation": "The payment service error rate jumped to 8.3%, meaning roughly 1 in 12 payment requests are failing. This is actively impacting customers.",
-  "first_action": "Check recent deployments: kubectl rollout history deployment/payment-service -n production",
-  "escalate": true
-}
 ```
 
 ## Setup
@@ -51,27 +37,53 @@ pip install -r ../../shared/requirements.txt
 ## Usage
 
 ```bash
-# From stdin (pipe from Grafana or test)
-cat alert.json | python main.py
-
-# From file
+# From webhook file
 python main.py --webhook alert.json
 
-# Route to Slack
+# From Grafana webhook (stdin)
+curl -X POST http://localhost:8080/webhook | python main.py
+
+# Classify and post to Slack
 python main.py --webhook alert.json --slack
 
+# Dry-run: classify but don't send Slack
+python main.py --webhook alert.json --dry-run --slack
+
 # Save result
-python main.py --webhook alert.json --output routing-result.json
+python main.py --webhook alert.json --output routing-result.md
+
+# Skip alert history logging
+python main.py --webhook alert.json --no-history
 ```
 
-## Required Environment Variables
+## Flags
 
-| Variable | Description |
+| Flag | Description |
 |---|---|
-| `GROQ_API_KEY` | Groq API key |
-| `SLACK_WEBHOOK_URL` | Slack incoming webhook URL (optional) |
+| `--webhook` | Path to Grafana webhook JSON file |
+| `--slack` | Post to Slack (requires `SLACK_WEBHOOK_URL`) |
+| `--dry-run` | Classify but do not send Slack notification |
+| `--no-history` | Skip appending to `alerts.log` |
+| `--output` | Save routing result as `.md` or `.html` |
 
-## Grafana Webhook Configuration
+## Severity Levels
 
-In Grafana: Alerting → Contact points → Add contact point → Type: Webhook
-Set URL to wherever you're running this tool (or use stdin piping in scripts).
+| Severity | Meaning | Color | Escalate within |
+|---|---|---|---|
+| P1 | Service down / data loss / breach | RED | 5 min |
+| P2 | Degraded performance / high error rate | YELLOW | 15 min |
+| P3 | Warning trend / approaching threshold | CYAN | 60 min |
+| P4 | Informational / minor anomaly | GREEN | — |
+
+## Alert History
+
+Every routing result is appended to `alerts.log` as a JSONL line for audit trail. Use `--no-history` to disable.
+
+## What's New
+
+- **`--dry-run` flag**: classify alert without sending to Slack
+- **Color-coded terminal output**: RED=P1, YELLOW=P2, CYAN=P3, GREEN=P4
+- **Escalation timeout warning**: shows "escalate within X min" for P1/P2
+- **`alerts.log` history**: JSONL append per alert for audit trail
+- **`--no-history` flag**: skip log file write
+- **Execution time** shown at end

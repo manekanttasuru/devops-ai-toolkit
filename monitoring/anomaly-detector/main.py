@@ -6,9 +6,11 @@ compares recent vs baseline using standard deviation, and uses AI to explain ano
 
 import argparse
 import json
+import logging
 import math
 import os
 import sys
+import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -20,9 +22,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from shared.llm_client import ask_groq
 
 load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
+                    datefmt="%H:%M:%S")
+log = logging.getLogger(__name__)
+
+RED = "\033[91m"
+YELLOW = "\033[93m"
+GREEN = "\033[92m"
+CYAN = "\033[96m"
+RESET = "\033[0m"
+
+URGENCY_COLOR = {"ACT NOW": RED, "INVESTIGATE": YELLOW, "WATCH": GREEN}
 
 SYSTEM_PROMPT = """You are a senior SRE anomaly analyst.
-Given these metric anomalies (values that deviated >2 standard deviations from baseline):
+Given these metric anomalies (values that deviated significantly from baseline):
 1. Explain each anomaly in plain language (not jargon)
 2. Assess if it looks like a leading indicator of an incident
 3. Suggest what to investigate before it crosses alert threshold
@@ -31,15 +44,19 @@ Given these metric anomalies (values that deviated >2 standard deviations from b
    - INVESTIGATE: Look into this within the hour
    - ACT NOW: Immediate action required
 
-Format each anomaly clearly with urgency rating and investigation steps.
+Format each anomaly as:
+[URGENCY] METRIC_NAME
+  What: plain English description
+  Why it matters: potential impact
+  Investigate: specific steps
 """
 
 
-def mean(values: list[float]) -> float:
+def mean(values: list) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
-def stddev(values: list[float]) -> float:
+def stddev(values: list) -> float:
     if len(values) < 2:
         return 0.0
     m = mean(values)
@@ -47,9 +64,25 @@ def stddev(values: list[float]) -> float:
     return math.sqrt(variance)
 
 
-def detect_anomalies(metrics: dict) -> list[dict]:
+def sparkline(values: list, width: int = 10) -> str:
+    """Generate a compact ASCII sparkline for a list of values."""
+    if not values:
+        return ""
+    blocks = " ▁▂▃▄▅▆▇█"
+    min_v = min(values)
+    max_v = max(values)
+    span = max_v - min_v or 1
+
+    step = max(1, len(values) // width)
+    sampled = values[::step][:width]
+
+    return "".join(blocks[int((v - min_v) / span * (len(blocks) - 1))] for v in sampled)
+
+
+def detect_anomalies(metrics: dict, threshold: float = 2.0) -> list:
     """
     metrics format: {metric_name: {"baseline": [values], "recent": [values]}}
+    Returns anomalies sorted by z_score descending.
     """
     anomalies = []
     for name, data in metrics.items():
@@ -68,7 +101,7 @@ def detect_anomalies(metrics: dict) -> list[dict]:
 
         z_score = abs(recent_mean - baseline_mean) / baseline_std
 
-        if z_score >= 2.0:
+        if z_score >= threshold:
             direction = "increased" if recent_mean > baseline_mean else "decreased"
             anomalies.append({
                 "metric": name,
@@ -79,13 +112,26 @@ def detect_anomalies(metrics: dict) -> list[dict]:
                 "direction": direction,
                 "change_pct": round(((recent_mean - baseline_mean) / baseline_mean) * 100, 1)
                               if baseline_mean != 0 else 0,
+                "sparkline": sparkline(recent),
             })
 
     return sorted(anomalies, key=lambda x: -x["z_score"])
 
 
+def validate_prometheus_url(base_url: str) -> bool:
+    """Check Prometheus is reachable before querying."""
+    try:
+        resp = requests.get(f"{base_url.rstrip('/')}/-/healthy", timeout=5)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
 def fetch_prometheus(base_url: str, metrics_query: str, hours: int) -> dict:
     """Query Prometheus for metric values over baseline and recent windows."""
+    if not validate_prometheus_url(base_url):
+        log.warning("Prometheus at %s is not reachable — results may be empty", base_url)
+
     now = int(datetime.now(timezone.utc).timestamp())
     recent_end = now
     recent_start = now - (6 * 3600)
@@ -97,7 +143,6 @@ def fetch_prometheus(base_url: str, metrics_query: str, hours: int) -> dict:
     for query in metrics_query.split(","):
         query = query.strip()
         try:
-            # Baseline
             resp = requests.get(
                 f"{base_url}/api/v1/query_range",
                 params={"query": query, "start": baseline_start,
@@ -113,7 +158,6 @@ def fetch_prometheus(base_url: str, metrics_query: str, hours: int) -> dict:
                     except (ValueError, TypeError):
                         pass
 
-            # Recent
             resp = requests.get(
                 f"{base_url}/api/v1/query_range",
                 params={"query": query, "start": recent_start,
@@ -131,7 +175,7 @@ def fetch_prometheus(base_url: str, metrics_query: str, hours: int) -> dict:
 
             result[query] = {"baseline": baseline_vals, "recent": recent_vals}
         except Exception as e:
-            print(f"[WARN] Failed to fetch {query}: {e}")
+            log.warning("Failed to fetch %s: %s", query, e)
 
     return result
 
@@ -153,7 +197,7 @@ def fetch_cloudwatch(region: str, hours: int) -> dict:
     ]
 
     result = {}
-    for namespace, metric_name, dimension_name in metrics_to_check:
+    for namespace, metric_name, _ in metrics_to_check:
         full_name = f"{namespace}/{metric_name}"
         try:
             def get_values(start, end):
@@ -170,7 +214,7 @@ def fetch_cloudwatch(region: str, hours: int) -> dict:
             if baseline_vals or recent_vals:
                 result[full_name] = {"baseline": baseline_vals, "recent": recent_vals}
         except Exception as e:
-            print(f"[WARN] {full_name}: {e}")
+            log.warning("%s: %s", full_name, e)
 
     return result
 
@@ -179,12 +223,41 @@ def read_custom_metrics(file_path: str) -> dict:
     """Read custom metrics JSON: {metric_name: {baseline: [...], recent: [...]}}"""
     path = Path(file_path)
     if not path.exists():
-        print(f"[ERROR] Metrics file not found: {file_path}")
+        log.error("Metrics file not found: %s", file_path)
         sys.exit(1)
     return json.loads(path.read_text())
 
 
-def build_report(source: str, anomalies: list[dict], analysis: str) -> str:
+def print_anomaly_list(anomalies: list, urgencies: dict):
+    """Print color-coded anomaly list with sparklines."""
+    print("\nAnomalies detected:")
+    for a in anomalies:
+        urgency = urgencies.get(a["metric"], "WATCH")
+        color = URGENCY_COLOR.get(urgency, RESET)
+        spark = a.get("sparkline", "")
+        print(f"  {color}[{urgency}]{RESET} {a['metric']}")
+        print(f"    {a['direction'].capitalize()} {abs(a['change_pct'])}% "
+              f"(z={a['z_score']}) — baseline: {a['baseline_mean']}, "
+              f"recent: {a['recent_mean']}")
+        if spark:
+            print(f"    Trend: {spark}")
+
+
+def parse_urgencies_from_analysis(analysis: str, anomalies: list) -> dict:
+    """Map metric names to urgency levels from AI analysis."""
+    urgencies = {}
+    for a in anomalies:
+        metric = a["metric"]
+        for urgency in ["ACT NOW", "INVESTIGATE", "WATCH"]:
+            if urgency in analysis and metric in analysis:
+                urgencies[metric] = urgency
+                break
+        if metric not in urgencies:
+            urgencies[metric] = "WATCH"
+    return urgencies
+
+
+def build_report(source: str, anomalies: list, analysis: str) -> str:
     lines = [
         "# Anomaly Detection Report",
         f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
@@ -202,6 +275,7 @@ def build_report(source: str, anomalies: list[dict], analysis: str) -> str:
 
 
 def main():
+    t0 = time.time()
     parser = argparse.ArgumentParser(description="Anomaly Detector")
     parser.add_argument("--source", choices=["prometheus", "cloudwatch", "custom"],
                         default="custom", help="Metric source")
@@ -209,16 +283,21 @@ def main():
     parser.add_argument("--metrics-file", help="Custom metrics JSON file")
     parser.add_argument("--hours", type=int, default=24,
                         help="Baseline lookback hours (default: 24)")
+    parser.add_argument("--threshold", type=float, default=2.0,
+                        help="Z-score threshold to flag anomaly (default: 2.0)")
+    parser.add_argument("--top", type=int, default=0,
+                        help="Limit output to top N anomalies by z-score")
     parser.add_argument("--output", help="Save report (.md or .html)")
     args = parser.parse_args()
 
-    print(f"[*] Anomaly Detector | Source: {args.source} | Lookback: {args.hours}h\n")
+    print(f"[*] Anomaly Detector | Source: {args.source} | "
+          f"Lookback: {args.hours}h | Threshold: {args.threshold}σ\n")
 
-    print(f"[1/3] Fetching metrics from {args.source}...")
+    log.info("Fetching metrics from %s...", args.source)
     if args.source == "prometheus":
         prom_url = os.getenv("PROMETHEUS_URL", "http://localhost:9090")
         if not args.metrics:
-            print("[ERROR] --metrics required for prometheus source")
+            log.error("--metrics required for prometheus source")
             sys.exit(1)
         metrics = fetch_prometheus(prom_url, args.metrics, args.hours)
     elif args.source == "cloudwatch":
@@ -226,34 +305,51 @@ def main():
         metrics = fetch_cloudwatch(region, args.hours)
     else:
         if not args.metrics_file:
-            print("[ERROR] --metrics-file required for custom source")
+            log.error("--metrics-file required for custom source")
             sys.exit(1)
         metrics = read_custom_metrics(args.metrics_file)
 
-    print(f"      Loaded {len(metrics)} metric(s)")
+    log.info("Loaded %d metric(s)", len(metrics))
 
-    print("[2/3] Computing baselines and detecting anomalies...")
-    anomalies = detect_anomalies(metrics)
-    print(f"      Found {len(anomalies)} anomaly/anomalies (>2σ deviation)")
+    log.info("Computing baselines and detecting anomalies (threshold: %.1fσ)...", args.threshold)
+    anomalies = detect_anomalies(metrics, threshold=args.threshold)
+
+    if args.top > 0:
+        anomalies = anomalies[:args.top]
+        log.info("Showing top %d anomalies", args.top)
+
+    log.info("Found %d anomaly/anomalies (>%.1fσ deviation)", len(anomalies), args.threshold)
 
     if not anomalies:
-        print("[OK] No significant anomalies detected.")
+        print(f"{GREEN}[OK] No significant anomalies detected.{RESET}")
         return
 
-    print("[3/3] Running AI analysis...")
-    anomaly_text = json.dumps(anomalies, indent=2)
+    log.info("Running AI analysis...")
+    anomaly_text = json.dumps([{k: v for k, v in a.items() if k != "sparkline"}
+                                for a in anomalies], indent=2)
     analysis = ask_groq(SYSTEM_PROMPT, anomaly_text, max_tokens=2048)
 
-    report = build_report(args.source, anomalies, analysis)
+    urgencies = parse_urgencies_from_analysis(analysis, anomalies)
+    print_anomaly_list(anomalies, urgencies)
+
     print("\n" + "=" * 60)
-    print(report)
+    print("## AI Analysis\n")
+    for urgency in ["ACT NOW", "INVESTIGATE", "WATCH"]:
+        color = URGENCY_COLOR[urgency]
+        analysis = analysis.replace(f"[{urgency}]", f"{color}[{urgency}]{RESET}")
+    print(analysis)
+
+    report = build_report(args.source, anomalies, analysis)
 
     if args.output:
         if args.output.endswith(".html"):
             Path(args.output).write_text(f"<html><body><pre>{report}</pre></body></html>")
         else:
             Path(args.output).write_text(report)
-        print(f"\n[+] Report saved to {args.output}")
+        log.info("Report saved to %s", args.output)
+
+    elapsed = time.time() - t0
+    print(f"\n    Execution time: {elapsed:.1f}s")
 
 
 if __name__ == "__main__":
