@@ -1,16 +1,24 @@
 """
 A4 — AWS Unused Resource Hunter
-Scans for stopped EC2 instances, unattached EBS volumes, unused EIPs,
-empty load balancers, and idle RDS instances. Estimates monthly cost waste.
+Scans for idle/unused AWS resources, estimates monthly waste,
+flags untagged resources, and exports findings as CSV.
 """
 
 import argparse
+import csv
+import io
+import itertools
+import json
+import logging
 import os
 import sys
+import threading
+import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import boto3
+from botocore.exceptions import NoCredentialsError, ClientError
 from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -18,273 +26,282 @@ from shared.llm_client import ask_groq
 
 load_dotenv()
 
-# Approximate monthly cost estimates per resource type
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
+                    datefmt="%H:%M:%S")
+log = logging.getLogger(__name__)
+
+BOLD = "\033[1m"; RED = "\033[91m"; YELLOW = "\033[93m"; GREEN = "\033[92m"
+CYAN = "\033[96m"; RESET = "\033[0m"
+
+REQUIRED_TAGS = {"Name", "Environment", "Owner"}
+
 COST_ESTIMATES = {
-    "ec2_stopped": 0.0,        # no compute, but EBS still billed
-    "ebs_unattached_gp2": 0.10,  # per GB/month
-    "ebs_unattached_gp3": 0.08,
-    "ebs_unattached_io1": 0.125,
-    "elastic_ip": 3.65,         # per month if unassociated
-    "nat_gateway": 45.0,        # base fee per month
-    "rds_stopped": 0.0,         # compute free but storage billed
-    "alb_empty": 18.0,          # LCU minimum per month
-    "nlb_empty": 16.0,
+    "ebs_per_gb_gp2": 0.10, "ebs_per_gb_gp3": 0.08,
+    "elastic_ip": 3.65, "nat_gateway": 45.0,
+    "alb_empty": 18.0, "nlb_empty": 16.0, "rds_idle": 50.0,
 }
 
 SYSTEM_PROMPT = """You are a senior AWS cost optimization engineer.
-Given the list of unused AWS resources with estimated monthly costs:
-1. Prioritize cleanup order by cost impact (highest savings first)
-2. Flag any resources that look risky to delete (check for tags, snapshots, naming)
-3. Generate safe AWS CLI deletion commands for each resource
-4. Note any resources that should be investigated before deletion
-5. Estimate total monthly savings if all resources are cleaned up
+Given unused resources with estimated monthly costs:
+1. Prioritize by cost impact (highest first)
+2. Flag resources risky to delete (snapshots, prod tags, naming)
+3. Validate the safe deletion commands provided
+4. Estimate total monthly savings
+5. Note untagged resources as governance risk
 
-Format as a prioritized action list with exact AWS CLI commands.
-Add a TOTAL ESTIMATED MONTHLY SAVINGS at the end.
+End with: TOTAL ESTIMATED MONTHLY SAVINGS: $X.XX
 """
 
 
-def get_client(service: str, region: str):
+class Spinner:
+    def __init__(self, msg):
+        self.msg = msg; self._stop = threading.Event()
+    def _spin(self):
+        for c in itertools.cycle("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"):
+            if self._stop.is_set(): break
+            print(f"\r  {CYAN}{c}{RESET}  {self.msg}", end="", flush=True)
+            time.sleep(0.1)
+        print(f"\r  {GREEN}✓{RESET}  {self.msg}    ")
+    def __enter__(self): threading.Thread(target=self._spin, daemon=True).start(); return self
+    def __exit__(self, *_): self._stop.set(); time.sleep(0.15)
+
+
+def validate_credentials(profile=None):
     try:
-        return boto3.client(service, region_name=region)
-    except Exception as e:
-        print(f"[ERROR] Cannot connect to {service}: {e}")
+        session = boto3.Session(profile_name=profile) if profile else boto3.Session()
+        session.client("sts").get_caller_identity()
+        return session
+    except NoCredentialsError:
+        print(f"\n{RED}[ERROR] No AWS credentials found.{RESET}")
+        print("  Set AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or use --profile")
+        sys.exit(1)
+    except ClientError as e:
+        print(f"\n{RED}[ERROR] AWS auth failed: {e}{RESET}")
         sys.exit(1)
 
 
-def find_stopped_ec2(ec2, days: int = 7) -> list[dict]:
+def missing_tags(tags: dict) -> list[str]:
+    return sorted(REQUIRED_TAGS - set(tags.keys()))
+
+
+def find_stopped_ec2(session, region: str, min_age_days: int) -> list[dict]:
+    ec2 = session.client("ec2", region_name=region)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=min_age_days)
     resources = []
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    r = ec2.describe_instances(
-        Filters=[{"Name": "instance-state-name", "Values": ["stopped"]}]
-    )
+    r = ec2.describe_instances(Filters=[{"Name": "instance-state-name", "Values": ["stopped"]}])
     for res in r["Reservations"]:
         for inst in res["Instances"]:
             launch = inst.get("LaunchTime", datetime.now(timezone.utc))
-            if hasattr(launch, "tzinfo") and launch.tzinfo is None:
+            if launch.tzinfo is None:
                 launch = launch.replace(tzinfo=timezone.utc)
+            if launch > cutoff:
+                continue
             tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
-            root_size = 0
-            for bdm in inst.get("BlockDeviceMappings", []):
-                # approximate — we can't get volume size from instance describe
-                root_size = 20  # assume 20GB default
+            missing = missing_tags(tags)
             resources.append({
-                "type": "EC2_STOPPED",
-                "id": inst["InstanceId"],
+                "type": "EC2_STOPPED", "id": inst["InstanceId"],
                 "name": tags.get("Name", inst["InstanceId"]),
-                "instance_type": inst.get("InstanceType", ""),
-                "stopped_since": str(launch),
-                "tags": tags,
-                "est_monthly_cost": round(root_size * COST_ESTIMATES["ebs_unattached_gp2"], 2),
-                "safe_to_delete": "DoNotDelete" not in tags.get("Name", "") and
-                                   tags.get("Environment") not in ("production", "prod"),
-                "delete_cmd": f"aws ec2 terminate-instances --instance-ids {inst['InstanceId']}",
+                "detail": f"type={inst.get('InstanceType','')} stopped since ~{launch.date()}",
+                "tags": tags, "missing_tags": missing,
+                "est_monthly_cost": 20 * COST_ESTIMATES["ebs_per_gb_gp2"],
+                "delete_cmd": f"aws ec2 terminate-instances --instance-ids {inst['InstanceId']} --region {region}",
             })
     return resources
 
 
-def find_unattached_ebs(ec2) -> list[dict]:
+def find_unattached_ebs(session, region: str) -> list[dict]:
+    ec2 = session.client("ec2", region_name=region)
     resources = []
-    r = ec2.describe_volumes(
-        Filters=[{"Name": "status", "Values": ["available"]}]
-    )
-    for vol in r["Volumes"]:
-        size_gb = vol["Size"]
-        vol_type = vol.get("VolumeType", "gp2")
-        rate = COST_ESTIMATES.get(f"ebs_unattached_{vol_type}", 0.10)
+    for vol in ec2.describe_volumes(Filters=[{"Name": "status", "Values": ["available"]}])["Volumes"]:
         tags = {t["Key"]: t["Value"] for t in vol.get("Tags", [])}
-        create_time = vol.get("CreateTime", datetime.now(timezone.utc))
+        rate = COST_ESTIMATES.get(f"ebs_per_gb_{vol.get('VolumeType','gp2')}", 0.10)
         resources.append({
-            "type": "EBS_UNATTACHED",
-            "id": vol["VolumeId"],
+            "type": "EBS_UNATTACHED", "id": vol["VolumeId"],
             "name": tags.get("Name", vol["VolumeId"]),
-            "size_gb": size_gb,
-            "vol_type": vol_type,
-            "created": str(create_time),
-            "tags": tags,
-            "est_monthly_cost": round(size_gb * rate, 2),
-            "delete_cmd": f"aws ec2 delete-volume --volume-id {vol['VolumeId']}",
+            "detail": f"{vol['Size']} GB {vol.get('VolumeType','gp2')}",
+            "tags": tags, "missing_tags": missing_tags(tags),
+            "est_monthly_cost": round(vol["Size"] * rate, 2),
+            "delete_cmd": f"aws ec2 delete-volume --volume-id {vol['VolumeId']} --region {region}",
         })
     return resources
 
 
-def find_unused_eips(ec2) -> list[dict]:
+def find_unused_eips(session, region: str) -> list[dict]:
+    ec2 = session.client("ec2", region_name=region)
     resources = []
-    r = ec2.describe_addresses()
-    for addr in r["Addresses"]:
-        if not addr.get("AssociationId"):
-            tags = {t["Key"]: t["Value"] for t in addr.get("Tags", [])}
-            resources.append({
-                "type": "ELASTIC_IP",
-                "id": addr.get("AllocationId", addr.get("PublicIp")),
-                "ip": addr.get("PublicIp", ""),
-                "tags": tags,
-                "est_monthly_cost": COST_ESTIMATES["elastic_ip"],
-                "delete_cmd": f"aws ec2 release-address --allocation-id {addr.get('AllocationId', '')}",
-            })
+    for addr in ec2.describe_addresses()["Addresses"]:
+        if addr.get("AssociationId"):
+            continue
+        tags = {t["Key"]: t["Value"] for t in addr.get("Tags", [])}
+        resources.append({
+            "type": "ELASTIC_IP", "id": addr.get("AllocationId", addr.get("PublicIp")),
+            "name": addr.get("PublicIp", ""),
+            "detail": f"unassociated EIP {addr.get('PublicIp','')}",
+            "tags": tags, "missing_tags": missing_tags(tags),
+            "est_monthly_cost": COST_ESTIMATES["elastic_ip"],
+            "delete_cmd": f"aws ec2 release-address --allocation-id {addr.get('AllocationId','')} --region {region}",
+        })
     return resources
 
 
-def find_empty_load_balancers(region: str) -> list[dict]:
+def find_empty_load_balancers(session, region: str) -> list[dict]:
     resources = []
     try:
-        elbv2 = boto3.client("elbv2", region_name=region)
-        lbs = elbv2.describe_load_balancers().get("LoadBalancers", [])
-        for lb in lbs:
-            tgs = elbv2.describe_target_groups(
-                LoadBalancerArn=lb["LoadBalancerArn"]
-            ).get("TargetGroups", [])
-            has_targets = False
-            for tg in tgs:
-                health = elbv2.describe_target_health(
-                    TargetGroupArn=tg["TargetGroupArn"]
-                ).get("TargetHealthDescriptions", [])
-                if health:
-                    has_targets = True
-                    break
+        elbv2 = session.client("elbv2", region_name=region)
+        for lb in elbv2.describe_load_balancers().get("LoadBalancers", []):
+            tgs = elbv2.describe_target_groups(LoadBalancerArn=lb["LoadBalancerArn"]).get("TargetGroups", [])
+            has_targets = any(
+                elbv2.describe_target_health(TargetGroupArn=tg["TargetGroupArn"])["TargetHealthDescriptions"]
+                for tg in tgs
+            )
             if not has_targets:
                 lb_type = lb.get("Type", "application")
-                cost = COST_ESTIMATES.get(f"{lb_type[:3]}b_empty", 18.0)
                 resources.append({
-                    "type": "LOAD_BALANCER_EMPTY",
-                    "id": lb["LoadBalancerArn"].split("/")[-2],
+                    "type": "LB_EMPTY", "id": lb["LoadBalancerArn"].split("/")[-2],
                     "name": lb["LoadBalancerName"],
-                    "lb_type": lb_type,
-                    "state": lb["State"]["Code"],
-                    "est_monthly_cost": cost,
-                    "delete_cmd": f"aws elbv2 delete-load-balancer --load-balancer-arn {lb['LoadBalancerArn']}",
+                    "detail": f"{lb_type} LB with no healthy targets",
+                    "tags": {}, "missing_tags": [],
+                    "est_monthly_cost": COST_ESTIMATES.get(f"{lb_type[:3]}b_empty", 18.0),
+                    "delete_cmd": f"aws elbv2 delete-load-balancer --load-balancer-arn {lb['LoadBalancerArn']} --region {region}",
                 })
     except Exception as e:
-        print(f"[WARN] Could not fetch load balancers: {e}")
+        log.warning("LB scan failed: %s", e)
     return resources
 
 
-def find_idle_rds(region: str) -> list[dict]:
+def find_idle_rds(session, region: str) -> list[dict]:
     resources = []
     try:
-        rds = boto3.client("rds", region_name=region)
-        cw = boto3.client("cloudwatch", region_name=region)
-        dbs = rds.describe_db_instances().get("DBInstances", [])
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=168)
-        for db in dbs:
+        rds = session.client("rds", region_name=region)
+        cw = session.client("cloudwatch", region_name=region)
+        for db in rds.describe_db_instances().get("DBInstances", []):
             if db["DBInstanceStatus"] != "available":
                 continue
-            try:
-                r = cw.get_metric_statistics(
-                    Namespace="AWS/RDS",
-                    MetricName="DatabaseConnections",
-                    Dimensions=[{"Name": "DBInstanceIdentifier",
-                                 "Value": db["DBInstanceIdentifier"]}],
-                    StartTime=cutoff,
-                    EndTime=datetime.now(timezone.utc),
-                    Period=86400, Statistics=["Average"],
-                )
-                datapoints = r.get("Datapoints", [])
-                avg_connections = (sum(d["Average"] for d in datapoints) / len(datapoints)
-                                   if datapoints else 0)
-                if avg_connections < 1:
-                    resources.append({
-                        "type": "RDS_IDLE",
-                        "id": db["DBInstanceIdentifier"],
-                        "engine": db["Engine"],
-                        "instance_class": db["DBInstanceClass"],
-                        "avg_connections_7d": round(avg_connections, 2),
-                        "est_monthly_cost": 50.0,  # rough estimate
-                        "delete_cmd": (f"aws rds create-db-snapshot --db-instance-identifier "
-                                       f"{db['DBInstanceIdentifier']} --db-snapshot-identifier "
-                                       f"{db['DBInstanceIdentifier']}-final-snapshot && "
-                                       f"aws rds delete-db-instance --db-instance-identifier "
-                                       f"{db['DBInstanceIdentifier']} --skip-final-snapshot"),
-                    })
-            except Exception:
-                pass
+            r = cw.get_metric_statistics(
+                Namespace="AWS/RDS", MetricName="DatabaseConnections",
+                Dimensions=[{"Name": "DBInstanceIdentifier", "Value": db["DBInstanceIdentifier"]}],
+                StartTime=datetime.now(timezone.utc) - timedelta(hours=168),
+                EndTime=datetime.now(timezone.utc),
+                Period=86400, Statistics=["Average"],
+            )
+            datapoints = r.get("Datapoints", [])
+            avg = sum(d["Average"] for d in datapoints) / len(datapoints) if datapoints else 0
+            if avg < 1:
+                resources.append({
+                    "type": "RDS_IDLE", "id": db["DBInstanceIdentifier"],
+                    "name": db["DBInstanceIdentifier"],
+                    "detail": f"{db['Engine']} {db['DBInstanceClass']} avg_connections=0 (7d)",
+                    "tags": {}, "missing_tags": [],
+                    "est_monthly_cost": COST_ESTIMATES["rds_idle"],
+                    "delete_cmd": (
+                        f"aws rds create-db-snapshot "
+                        f"--db-instance-identifier {db['DBInstanceIdentifier']} "
+                        f"--db-snapshot-identifier {db['DBInstanceIdentifier']}-final && "
+                        f"aws rds delete-db-instance "
+                        f"--db-instance-identifier {db['DBInstanceIdentifier']} --skip-final-snapshot"
+                    ),
+                })
     except Exception as e:
-        print(f"[WARN] Could not fetch RDS: {e}")
+        log.warning("RDS scan failed: %s", e)
     return resources
 
 
-def build_summary(all_resources: list[dict]) -> str:
-    total_cost = sum(r.get("est_monthly_cost", 0) for r in all_resources)
-    lines = [
-        f"Total unused resources found: {len(all_resources)}",
-        f"Estimated monthly waste: ${total_cost:.2f}",
-        "",
-    ]
-    for r in sorted(all_resources, key=lambda x: x.get("est_monthly_cost", 0), reverse=True):
-        lines.append(f"[{r['type']}] {r.get('name', r['id'])} — "
-                     f"${r.get('est_monthly_cost', 0):.2f}/mo")
-        for k in ["size_gb", "vol_type", "instance_type", "lb_type",
-                  "engine", "avg_connections_7d", "stopped_since"]:
-            if k in r:
-                lines.append(f"  {k}: {r[k]}")
-        lines.append(f"  Tags: {r.get('tags', {})}")
-        lines.append(f"  Delete: {r.get('delete_cmd', 'N/A')}")
+def export_csv(resources: list[dict], path: str):
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=[
+            "type", "id", "name", "detail", "est_monthly_cost", "missing_tags", "delete_cmd"
+        ])
+        writer.writeheader()
+        for r in resources:
+            writer.writerow({
+                "type": r["type"], "id": r["id"], "name": r["name"],
+                "detail": r["detail"],
+                "est_monthly_cost": r["est_monthly_cost"],
+                "missing_tags": ",".join(r.get("missing_tags", [])),
+                "delete_cmd": r["delete_cmd"],
+            })
+    log.info("CSV exported to %s", path)
+
+
+def build_summary(resources: list[dict]) -> str:
+    total = sum(r["est_monthly_cost"] for r in resources)
+    lines = [f"Total unused resources: {len(resources)}",
+             f"Estimated monthly waste: ${total:.2f}\n"]
+    for r in sorted(resources, key=lambda x: -x["est_monthly_cost"]):
+        warn = f" {YELLOW}⚠ missing tags: {r['missing_tags']}{RESET}" if r.get("missing_tags") else ""
+        lines.append(f"[{r['type']}] {r['name']} — ${r['est_monthly_cost']:.2f}/mo{warn}")
+        lines.append(f"  {r['detail']}")
+        lines.append(f"  {CYAN}Delete:{RESET} {r['delete_cmd']}")
         lines.append("")
+    lines.append(f"\n{BOLD}TOTAL ESTIMATED MONTHLY WASTE: ${total:.2f}{RESET}")
     return "\n".join(lines)
 
 
 def main():
     parser = argparse.ArgumentParser(description="AWS Unused Resource Hunter")
+    parser.add_argument("--profile", help="AWS named profile")
+    parser.add_argument("--region", default=os.getenv("AWS_REGION", "us-east-1"))
+    parser.add_argument("--min-age", type=int, default=7,
+                        help="Only flag resources older than N days (default: 7)")
+    parser.add_argument("--export", help="Export findings to CSV file")
     parser.add_argument("--output", help="Save report (.md or .html)")
     args = parser.parse_args()
 
-    region = os.getenv("AWS_REGION", "us-east-1")
-    print(f"[*] AWS Unused Resource Hunter | Region: {region}\n")
+    print(f"\n{BOLD}[*] AWS Unused Resource Hunter{RESET} | Region: {args.region} | Min age: {args.min_age}d\n")
+    session = validate_credentials(args.profile)
 
-    ec2 = get_client("ec2", region)
+    all_resources = []
 
-    print("[1/5] Scanning for stopped EC2 instances (>7 days)...")
-    stopped_ec2 = find_stopped_ec2(ec2)
-    print(f"      Found {len(stopped_ec2)}")
+    with Spinner(f"Scanning stopped EC2 instances (>{args.min_age}d)..."):
+        all_resources += find_stopped_ec2(session, args.region, args.min_age)
 
-    print("[2/5] Scanning for unattached EBS volumes...")
-    unattached_ebs = find_unattached_ebs(ec2)
-    print(f"      Found {len(unattached_ebs)}")
+    with Spinner("Scanning unattached EBS volumes..."):
+        all_resources += find_unattached_ebs(session, args.region)
 
-    print("[3/5] Scanning for unassociated Elastic IPs...")
-    unused_eips = find_unused_eips(ec2)
-    print(f"      Found {len(unused_eips)}")
+    with Spinner("Scanning unassociated Elastic IPs..."):
+        all_resources += find_unused_eips(session, args.region)
 
-    print("[4/5] Scanning for load balancers with no targets...")
-    empty_lbs = find_empty_load_balancers(region)
-    print(f"      Found {len(empty_lbs)}")
+    with Spinner("Scanning empty load balancers..."):
+        all_resources += find_empty_load_balancers(session, args.region)
 
-    print("[5/5] Scanning for idle RDS instances (CloudWatch)...")
-    idle_rds = find_idle_rds(region)
-    print(f"      Found {len(idle_rds)}")
+    with Spinner("Scanning idle RDS instances (CloudWatch 7d)..."):
+        all_resources += find_idle_rds(session, args.region)
 
-    all_resources = stopped_ec2 + unattached_ebs + unused_eips + empty_lbs + idle_rds
     if not all_resources:
-        print("\n[OK] No unused resources found.")
+        print(f"\n{GREEN}[OK] No unused resources found.{RESET}")
         return
 
+    total_waste = sum(r["est_monthly_cost"] for r in all_resources)
+    untagged = [r for r in all_resources if r.get("missing_tags")]
+    log.info("Found %d unused resources | ~$%.2f/mo | %d untagged",
+             len(all_resources), total_waste, len(untagged))
+
     summary = build_summary(all_resources)
-    print("\n[*] Generating AI cost optimization plan...")
-    analysis = ask_groq(SYSTEM_PROMPT, summary, max_tokens=2048)
+    print("\n" + summary)
+
+    print(f"\n[*] Running AI cost optimization analysis...")
+    analysis = ask_groq(SYSTEM_PROMPT, summary[:6000], max_tokens=2048)
 
     report = "\n".join([
         "# AWS Unused Resource Hunter",
         f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
-        "",
-        "## Inventory",
-        "```",
-        summary,
-        "```",
-        "",
-        "## AI Cost Optimization Plan",
-        "",
-        analysis,
+        f"**Estimated monthly waste: ${total_waste:.2f}**",
+        "", "## Inventory", "```", summary, "```",
+        "", "## AI Cost Optimization Plan", "", analysis,
     ])
-
     print("\n" + "=" * 60)
     print(report)
+
+    if args.export:
+        export_csv(all_resources, args.export)
+        print(f"{GREEN}[+] CSV exported to {args.export}{RESET}")
 
     if args.output:
         if args.output.endswith(".html"):
             Path(args.output).write_text(f"<html><body><pre>{report}</pre></body></html>")
         else:
             Path(args.output).write_text(report)
-        print(f"\n[+] Report saved to {args.output}")
+        log.info("Report saved to %s", args.output)
 
 
 if __name__ == "__main__":

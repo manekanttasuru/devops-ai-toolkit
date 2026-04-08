@@ -1,6 +1,6 @@
 # A2 — AWS Security Group Auditor
 
-Scans all security groups across all VPCs for dangerous inbound rules (0.0.0.0/0, ::/0), identifies which EC2/RDS resources are exposed, and generates AI-powered remediation recommendations.
+Scans all security groups for dangerous inbound rules, overly broad egress, orphaned groups with no resources attached, and generates exact remediation AWS CLI commands.
 
 ## Architecture
 
@@ -8,41 +8,25 @@ Scans all security groups across all VPCs for dangerous inbound rules (0.0.0.0/0
 ┌──────────────────────────────────────────────────────────┐
 │              Security Group Auditor                      │
 │                                                          │
-│  boto3 EC2 ──► describe_security_groups (all VPCs)      │
+│  validate_credentials() ──► STS check                    │
+│  [spinner] describe_security_groups (all VPCs)           │
+│  [spinner] cross-reference EC2/RDS resources             │
 │       │                                                  │
 │       ▼                                                  │
-│  Check each inbound rule:                                │
-│    - 0.0.0.0/0 on any port ──► flag                     │
-│    - ::/0 on any port ──► flag                          │
-│    - Sensitive ports: 22, 3389, 3306, 5432,             │
-│      6379, 27017, 9200, 9300 ──► CRITICAL               │
+│  Per rule:                                               │
+│    - 0.0.0.0/0 inbound → port name mapping               │
+│      "SSH (22)" / "MySQL/RDS (3306)" / "RDP (3389)"     │
+│    - ::/0 IPv6 open → flag                               │
+│    - Egress 0.0.0.0/0 protocol=-1 → MEDIUM               │
+│    - No resources attached → ORPHANED                    │
 │       │                                                  │
 │       ▼                                                  │
-│  Cross-reference: describe_instances + describe_db_inst  │
-│  → which EC2/RDS use this SG?                           │
+│  Remediation command per finding:                        │
+│    aws ec2 revoke-security-group-ingress --group-id X   │
 │       │                                                  │
 │       ▼                                                  │
-│  Groq LLaMA 3.3-70b ──► risk per resource + fixes       │
+│  Groq LLaMA 3.3-70b ──► risk analysis + validated fixes  │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Example Output
-
-```
-[CRITICAL] sg-0abc123 (web-tier) | VPC: vpc-12345
-  Attached to: EC2:prod-web-server-01(running), EC2:prod-web-server-02(running)
-  Port 22 (SSH) open to 0.0.0.0/0
-
-AI ANALYSIS:
-CRITICAL: SSH port 22 exposed to internet on production web servers.
-Risk: Brute-force attacks, credential stuffing, lateral movement.
-Fix:
-  aws ec2 revoke-security-group-ingress \
-    --group-id sg-0abc123 \
-    --protocol tcp --port 22 --cidr 0.0.0.0/0
-  aws ec2 authorize-security-group-ingress \
-    --group-id sg-0abc123 \
-    --protocol tcp --port 22 --cidr 10.0.0.0/8
 ```
 
 ## Setup
@@ -56,27 +40,42 @@ pip install -r ../../shared/requirements.txt
 
 ```bash
 python main.py
+python main.py --profile prod-readonly
+python main.py --region eu-west-1
 python main.py --output sg-audit.md
 ```
 
-## Required Environment Variables
+## Flags
 
-| Variable | Description |
+| Flag | Description |
 |---|---|
-| `GROQ_API_KEY` | Groq API key |
-| `AWS_REGION` | AWS region to scan |
-| `AWS_ACCESS_KEY_ID` | AWS credentials |
-| `AWS_SECRET_ACCESS_KEY` | AWS credentials |
+| `--profile` | AWS named profile |
+| `--region` | AWS region override (fallback: `AWS_REGION` env) |
+| `--output` | Save report as `.md` or `.html` |
+
+## Color Coding
+
+| Color | Meaning |
+|---|---|
+| RED | CRITICAL — sensitive port open to internet |
+| YELLOW | HIGH/MEDIUM — open port or broad egress |
+| CYAN | LOW — orphaned security group |
 
 ## IAM Permissions Required
 
 ```json
 {
-  "Effect": "Allow",
-  "Action": [
-    "ec2:DescribeSecurityGroups", "ec2:DescribeInstances",
-    "rds:DescribeDBInstances"
-  ],
+  "Action": ["ec2:DescribeSecurityGroups","ec2:DescribeInstances",
+             "rds:DescribeDBInstances"],
   "Resource": "*"
 }
 ```
+
+## What's New
+
+- **Orphaned SG detection**: flags groups with no EC2/RDS resources attached
+- **Egress rule check**: flags 0.0.0.0/0 all-protocol egress (data exfiltration risk)
+- **Port name mapping**: shows "SSH (22)", "MySQL/RDS (3306)" instead of raw port numbers
+- **Remediation commands**: exact `aws ec2 revoke-security-group-ingress` per finding
+- **Color-coded output**: RED/YELLOW/CYAN by severity
+- **`--profile` flag**, credential validation at startup, progress spinner
