@@ -1,13 +1,16 @@
 """
 T2 — Terraform Drift Detector
-Runs terraform plan in the current directory, parses output to identify
-unexpected changes, classifies drift type, and uses AI to explain risk.
+Runs terraform plan, classifies drift as INTENTIONAL/ACCIDENTAL/CONCERNING/UNKNOWN,
+provides per-resource recommendations and timestamps.
 """
 
 import argparse
+import json
+import logging
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -18,146 +21,217 @@ from shared.llm_client import ask_groq
 
 load_dotenv()
 
-SYSTEM_PROMPT = """You are a senior platform engineer specializing in infrastructure drift analysis.
-Given the Terraform plan output showing unexpected changes:
-1. Explain what drifted and the likely cause
-2. Classify each change as:
-   - INTENTIONAL: safe to import or apply (someone changed it manually for a reason)
-   - ACCIDENTAL: should be reverted (unintended manual change, possible incident)
-   - CONCERNING: investigate before touching (could be a security incident or unauthorized access)
-3. For each drifted resource provide:
-   - What changed (old vs new value)
-   - Risk level: LOW / MEDIUM / HIGH / CRITICAL
-   - Exact terraform import command (if applicable) or revert steps
-   - Investigation steps if concerning
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
+                    datefmt="%H:%M:%S")
+log = logging.getLogger(__name__)
 
-Pay special attention to:
-- Security group rule changes (port openings = CRITICAL)
-- IAM policy changes (CRITICAL)
-- Encryption setting changes (HIGH)
-- Tag changes (usually LOW)
-- Instance type changes (MEDIUM)
+BOLD = "\033[1m"; RED = "\033[91m"; YELLOW = "\033[93m"; GREEN = "\033[92m"
+CYAN = "\033[96m"; RESET = "\033[0m"
+
+DRIFT_CLASS_COLORS = {
+    "CONCERNING": RED, "ACCIDENTAL": YELLOW,
+    "INTENTIONAL": GREEN, "UNKNOWN": CYAN,
+}
+
+SYSTEM_PROMPT = """You are a senior platform engineer specializing in infrastructure drift analysis.
+For each drifted resource:
+1. Classify: INTENTIONAL / ACCIDENTAL / CONCERNING / UNKNOWN
+2. What changed and the likely cause
+3. Risk level: LOW / MEDIUM / HIGH / CRITICAL
+4. Recommendation: one of:
+   - "terraform import" (if intentional, bring TF state in sync)
+   - "terraform apply" (if state should override the manual change)
+   - "investigate first" (if suspicious — possible unauthorized change)
+5. Exact command for the recommendation
+
+Pay special attention to security group and IAM changes (flag as CONCERNING).
+Tag-only changes are usually INTENTIONAL (low risk).
+
+End with: DRIFT SUMMARY: X resources drifted, Y need immediate attention.
 """
 
-DRIFT_PATTERNS = {
-    "configuration": [
-        r'instance_type\s*:', r'ami\s*:', r'instance_class\s*:',
-        r'engine_version\s*:', r'allocated_storage\s*:',
-    ],
-    "tag": [r'tags\s*:', r'"Name"\s*:', r'"Environment"\s*:'],
-    "security": [
-        r'cidr_blocks\s*:', r'from_port\s*:', r'to_port\s*:',
-        r'encrypted\s*:', r'storage_encrypted\s*:', r'policy\s*:',
-        r'iam_instance_profile\s*:',
-    ],
-    "deletion": [r'# .* will be destroyed', r'# .* must be replaced'],
-}
+SECURITY_DRIFT_PATTERNS = [
+    r'cidr_blocks', r'from_port', r'to_port', r'ingress', r'egress',
+    r'encrypted', r'storage_encrypted', r'policy', r'iam_instance_profile',
+    r'publicly_accessible',
+]
+TAG_PATTERNS = [r'tags\s*=', r'"Name"', r'"Environment"', r'"Owner"', r'"Terraform"']
+
+
+def check_terraform_binary() -> bool:
+    try:
+        subprocess.run(["terraform", "version"], capture_output=True, timeout=10)
+        return True
+    except FileNotFoundError:
+        print(f"\n{RED}[ERROR] terraform not found in PATH.{RESET}")
+        print("  Install: https://developer.hashicorp.com/terraform/downloads")
+        return False
 
 
 def run_terraform_plan() -> str:
+    log.info("Running terraform plan -refresh=true...")
     try:
-        result = subprocess.run(
-            ["terraform", "plan", "-no-color", "-refresh=true"],
-            capture_output=True, text=True, timeout=300
-        )
-        return result.stdout + result.stderr
-    except FileNotFoundError:
-        print("[ERROR] terraform not found in PATH. Install from hashicorp.com/terraform")
-        sys.exit(1)
+        r = subprocess.run(["terraform", "plan", "-no-color", "-refresh=true"],
+                           capture_output=True, text=True, timeout=300)
+        return r.stdout + r.stderr
     except subprocess.TimeoutExpired:
-        print("[ERROR] terraform plan timed out.")
+        log.error("terraform plan timed out")
         sys.exit(1)
 
 
-def classify_changes(plan_text: str) -> list[dict]:
-    changes = []
-    current_resource = None
+def is_tag_only_drift(context: str) -> bool:
+    has_tag = any(re.search(p, context, re.IGNORECASE) for p in TAG_PATTERNS)
+    has_security = any(re.search(p, context, re.IGNORECASE) for p in SECURITY_DRIFT_PATTERNS)
+    return has_tag and not has_security
 
+
+def classify_drift(resource: str, action: str, context: str) -> dict:
+    is_security = any(re.search(p, context, re.IGNORECASE) for p in SECURITY_DRIFT_PATTERNS)
+    is_tag = is_tag_only_drift(context)
+
+    if action == "destroyed":
+        classification = "CONCERNING"
+        recommendation = "investigate first"
+        cmd = f"terraform state show '{resource}'"
+    elif is_security:
+        classification = "CONCERNING"
+        recommendation = "investigate first"
+        cmd = f"terraform plan -target='{resource}' -no-color | head -60"
+    elif is_tag:
+        classification = "INTENTIONAL"
+        recommendation = "terraform apply"
+        cmd = f"terraform apply -target='{resource}' -auto-approve"
+    elif action in ("updated", "replaced"):
+        classification = "UNKNOWN"
+        recommendation = "investigate first"
+        cmd = f"terraform plan -target='{resource}' -no-color"
+    else:
+        classification = "UNKNOWN"
+        recommendation = "investigate first"
+        cmd = f"terraform state show '{resource}'"
+
+    return {
+        "resource": resource,
+        "action": action,
+        "classification": classification,
+        "recommendation": recommendation,
+        "command": cmd,
+        "is_security_related": is_security,
+        "is_tag_only": is_tag,
+        "detected_at": datetime.utcnow().isoformat() + "Z",
+        "context_snippet": context[:300],
+    }
+
+
+def parse_plan(plan_text: str, ignore_tags: bool) -> list[dict]:
+    changes = []
     lines = plan_text.split("\n")
+
     for i, line in enumerate(lines):
-        # Detect resource blocks with changes
-        resource_match = re.search(
-            r'# ([\w."\[\]0-9-]+) (will be|must be|has been) (updated|replaced|created|destroyed)',
+        m = re.search(
+            r'# ([\w."[\]0-9\-_]+) (will be|must be) (updated in-place|replaced|destroyed|created)',
             line
         )
-        if resource_match:
-            current_resource = resource_match.group(1)
-            change_type = resource_match.group(3)
-            drift_type = "deletion" if change_type in ("destroyed",) else "unknown"
+        if not m:
+            continue
+        resource = m.group(1)
+        action_raw = m.group(3)
+        action = action_raw.split()[0]  # first word
 
-            # Classify by content
-            context = "\n".join(lines[i:min(i + 20, len(lines))])
-            detected_type = "configuration"
-            for dtype, patterns in DRIFT_PATTERNS.items():
-                for pat in patterns:
-                    if re.search(pat, context, re.IGNORECASE):
-                        detected_type = dtype
-                        break
+        context = "\n".join(lines[i:min(i + 25, len(lines))])
 
-            changes.append({
-                "resource": current_resource,
-                "change_action": change_type,
-                "drift_type": detected_type,
-                "context": context[:400],
-            })
+        if ignore_tags and is_tag_only_drift(context):
+            log.debug("Skipping tag-only drift for %s (--ignore-tags)", resource)
+            continue
+
+        changes.append(classify_drift(resource, action, context))
 
     return changes
 
 
-def build_report(changes: list[dict], analysis: str, plan_text: str) -> str:
-    has_changes = bool(changes) or "No changes" not in plan_text
-
-    lines = [
-        "# Terraform Drift Detection Report",
-        f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
-        "",
-    ]
-
-    if not changes and "No changes" in plan_text:
-        lines.append("## Result: NO DRIFT DETECTED")
-        lines.append("Infrastructure matches Terraform state perfectly.")
-        return "\n".join(lines)
-
-    lines.append(f"## Drifted Resources ({len(changes)} found)")
-    for c in changes:
-        lines.append(f"- `{c['resource']}` — {c['change_action']} [{c['drift_type']} drift]")
-
-    lines += ["", "## AI Drift Analysis", "", analysis]
-    return "\n".join(lines)
+def print_drift_summary(changes: list[dict]):
+    concerning = [c for c in changes if c["classification"] in ("CONCERNING", "UNKNOWN")]
+    print(f"\n{BOLD}  DRIFT SUMMARY{RESET}")
+    print(f"  {'─' * 40}")
+    print(f"  Total drifted resources:  {len(changes)}")
+    print(f"  Need immediate attention: {RED}{len(concerning)}{RESET}")
+    print(f"  {'─' * 40}")
+    for cls in ["CONCERNING", "UNKNOWN", "ACCIDENTAL", "INTENTIONAL"]:
+        count = sum(1 for c in changes if c["classification"] == cls)
+        if count:
+            color = DRIFT_CLASS_COLORS[cls]
+            print(f"  {color}{cls:<14}{RESET}  {'█' * count} {count}")
+    print()
 
 
 def main():
+    start = time.time()
     parser = argparse.ArgumentParser(description="Terraform Drift Detector")
+    parser.add_argument("--ignore-tags", action="store_true",
+                        help="Skip tag-only drift (usually low risk)")
     parser.add_argument("--output", help="Save report (.md or .html)")
     args = parser.parse_args()
 
-    print("[*] Terraform Drift Detector")
-    print("[*] Running terraform plan to detect drift...\n")
+    print(f"\n{BOLD}[*] Terraform Drift Detector{RESET}\n")
+
+    if not check_terraform_binary():
+        sys.exit(1)
 
     plan_text = run_terraform_plan()
 
-    print("[1/2] Parsing plan output for drifted resources...")
-    changes = classify_changes(plan_text)
-
-    if not changes and "No changes" in plan_text:
-        print("[OK] No drift detected. Infrastructure matches Terraform state.")
+    if "No changes" in plan_text and "infrastructure matches" in plan_text:
+        elapsed = time.time() - start
+        print(f"{GREEN}[OK] No drift detected. Infrastructure matches Terraform state.{RESET}")
+        log.info("Completed in %.1fs", elapsed)
         return
 
-    print(f"      Found {len(changes)} resource(s) with changes")
+    log.info("Classifying drifted resources%s...",
+             " (ignoring tag-only drift)" if args.ignore_tags else "")
+    changes = parse_plan(plan_text, args.ignore_tags)
 
-    print("[2/2] Running AI drift analysis...")
-    analysis = ask_groq(SYSTEM_PROMPT, plan_text[:8000], max_tokens=2048)
+    if not changes:
+        print(f"{GREEN}[OK] No significant drift found{' (tag changes ignored)' if args.ignore_tags else ''}.{RESET}")
+        return
 
-    report = build_report(changes, analysis, plan_text)
+    log.info("Running AI drift analysis on %d resource(s)...", len(changes))
+    drift_text = json.dumps(changes, indent=2)
+    analysis = ask_groq(SYSTEM_PROMPT,
+                        f"DRIFTED RESOURCES:\n{drift_text}\n\nPLAN:\n{plan_text[:4000]}",
+                        max_tokens=2048)
+
+    elapsed = time.time() - start
+
+    # Print per-resource summary
+    print(f"\n{BOLD}Drifted Resources:{RESET}")
+    for c in changes:
+        color = DRIFT_CLASS_COLORS.get(c["classification"], RESET)
+        sec_warn = f" {RED}[SECURITY]{RESET}" if c["is_security_related"] else ""
+        print(f"  {color}[{c['classification']}]{RESET} {c['resource']} — {c['action']}{sec_warn}")
+        print(f"    → {c['recommendation']}: {CYAN}{c['command']}{RESET}")
+        print(f"    Detected: {c['detected_at']}")
+
+    report = "\n".join([
+        "# Terraform Drift Detection Report",
+        f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+        f"Analysis time: {elapsed:.1f}s",
+        "",
+        f"## Drifted Resources ({len(changes)})",
+        *[f"- [{c['classification']}] `{c['resource']}` — {c['action']} | "
+          f"recommend: `{c['recommendation']}`" for c in changes],
+        "", "## AI Analysis", "", analysis,
+    ])
+
     print("\n" + "=" * 60)
     print(report)
+    print_drift_summary(changes)
+    log.info("Analysis completed in %.1fs", elapsed)
 
     if args.output:
         if args.output.endswith(".html"):
             Path(args.output).write_text(f"<html><body><pre>{report}</pre></body></html>")
         else:
             Path(args.output).write_text(report)
-        print(f"\n[+] Report saved to {args.output}")
+        log.info("Report saved to %s", args.output)
 
 
 if __name__ == "__main__":

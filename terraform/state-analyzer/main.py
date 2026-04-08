@@ -1,12 +1,16 @@
 """
 T3 — Terraform State Analyzer
-Reads terraform.tfstate, identifies orphaned resources, missing tags,
-sensitive state outputs, and stale resources. AI produces cleanup plan.
+Reads terraform.tfstate, finds duplicates, sensitive values,
+empty attributes, resource age, and produces a cleanup plan.
 """
 
 import argparse
 import json
+import logging
+import re
 import sys
+import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -17,164 +21,258 @@ from shared.llm_client import ask_groq
 
 load_dotenv()
 
-SYSTEM_PROMPT = """You are a senior platform engineer specializing in Terraform state management.
-Analyze the provided state file summary and:
-1. Flag orphaned or zombie resources (in state but likely no longer needed)
-2. Identify resources missing standard tags (Name, Environment, Owner)
-3. Detect sensitive values in state outputs that should use sensitive=true
-4. Find resources not modified in >90 days that may be stale
-5. Suggest exact terraform state rm commands for orphaned resources
-6. Identify which outputs need sensitive=true added
-7. Flag any unusual state patterns (duplicate resources, empty modules)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
+                    datefmt="%H:%M:%S")
+log = logging.getLogger(__name__)
 
-Format as prioritized findings with SEVERITY and exact fix commands.
-"""
+BOLD = "\033[1m"; RED = "\033[91m"; YELLOW = "\033[93m"; GREEN = "\033[92m"
+CYAN = "\033[96m"; RESET = "\033[0m"
 
 REQUIRED_TAGS = {"Name", "Environment", "Owner"}
-SENSITIVE_KEYWORDS = {"password", "secret", "key", "token", "credential",
-                      "private_key", "access_key", "api_key"}
+SENSITIVE_KEYWORDS = {
+    "password", "secret", "key", "token", "credential", "private_key",
+    "access_key", "api_key", "client_secret", "auth_token", "passwd",
+}
+SENSITIVE_VALUE_PATTERNS = [
+    r'-----BEGIN (RSA |EC )?PRIVATE KEY',
+    r'AKIA[A-Z0-9]{16}',
+    r'ghp_[A-Za-z0-9]{36}',
+    r'sk-[A-Za-z0-9]{48}',
+]
+
+SYSTEM_PROMPT = """You are a senior platform engineer specializing in Terraform state management.
+Analyze the state findings and:
+1. Flag orphaned/zombie resources with terraform state rm commands
+2. Identify duplicate resource names and explain the risk
+3. Flag sensitive values — provide sensitive=true fix
+4. Flag resources with empty/null attributes (incomplete provisioning)
+5. Flag stale resources not modified in >90 days
+6. Prioritize findings: CRITICAL / HIGH / MEDIUM / LOW
+
+Include exact terraform state rm or terraform console commands where applicable.
+"""
 
 
-def parse_state(state_path: str) -> dict:
-    path = Path(state_path)
-    if not path.exists():
-        print(f"[ERROR] State file not found: {state_path}")
+def check_terraform_binary() -> bool:
+    import subprocess
+    try:
+        subprocess.run(["terraform", "version"], capture_output=True, timeout=10)
+        return True
+    except FileNotFoundError:
+        log.warning("terraform binary not found — state analysis still works without it")
+        return False
+
+
+def parse_state(path: str) -> dict:
+    p = Path(path)
+    if not p.exists():
+        log.error("State file not found: %s", path)
         sys.exit(1)
-
-    with open(path) as f:
-        state = json.load(f)
-
-    return state
+    return json.loads(p.read_text())
 
 
-def analyze_resources(state: dict) -> dict:
-    analysis = {
-        "total_resources": 0,
+def is_sensitive_value(key: str, value) -> bool:
+    if not isinstance(value, str) or len(value) < 6:
+        return False
+    k = key.lower()
+    if any(kw in k for kw in SENSITIVE_KEYWORDS):
+        return True
+    if any(re.search(p, str(value)) for p in SENSITIVE_VALUE_PATTERNS):
+        return True
+    return False
+
+
+def estimate_age_days(attrs: dict) -> int | None:
+    for field in ("create_time", "created_at", "creation_date",
+                  "launch_time", "create_date", "CreationDate"):
+        val = attrs.get(field)
+        if val and isinstance(val, str):
+            for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ",
+                        "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S+00:00"):
+                try:
+                    dt = datetime.strptime(val[:26], fmt).replace(tzinfo=timezone.utc)
+                    return (datetime.now(timezone.utc) - dt).days
+                except ValueError:
+                    continue
+    return None
+
+
+def analyze_state(state: dict, resource_filter: str | None) -> dict:
+    resources = state.get("resources", [])
+    if resource_filter:
+        resources = [r for r in resources if r.get("type", "").startswith(resource_filter)]
+
+    results = {
+        "total": len(resources),
         "missing_tags": [],
-        "stale_resources": [],
         "sensitive_outputs": [],
-        "resource_types": {},
-        "modules": [],
+        "sensitive_attrs": [],
+        "duplicate_names": [],
+        "empty_attrs": [],
+        "stale_resources": [],
+        "resource_type_counts": defaultdict(int),
+        "state_meta": {
+            "version": state.get("version"),
+            "tf_version": state.get("terraform_version"),
+            "serial": state.get("serial"),
+            "backend": state.get("backend", {}).get("type", "local"),
+        },
     }
 
-    resources = state.get("resources", [])
-    analysis["total_resources"] = len(resources)
+    name_map: dict[str, list[str]] = defaultdict(list)
 
     for res in resources:
-        res_type = res.get("type", "unknown")
-        analysis["resource_types"][res_type] = analysis["resource_types"].get(res_type, 0) + 1
+        rtype = res.get("type", "unknown")
+        rname = res.get("name", "")
+        results["resource_type_counts"][rtype] += 1
+        addr = f"{rtype}.{rname}"
+        name_map[rname].append(addr)
 
-        for instance in res.get("instances", []):
-            attrs = instance.get("attributes", {})
+        for inst in res.get("instances", []):
+            attrs = inst.get("attributes", {}) or {}
 
-            # Check for missing tags
+            # Missing tags
             tags = attrs.get("tags", {}) or {}
             missing = REQUIRED_TAGS - set(tags.keys())
             if missing:
-                analysis["missing_tags"].append({
-                    "resource": f"{res_type}.{res.get('name', '')}",
-                    "missing_tags": list(missing),
-                    "module": res.get("module", "root"),
+                results["missing_tags"].append({
+                    "resource": addr,
+                    "missing": sorted(missing),
                 })
 
-    # Check outputs for sensitive values
-    outputs = state.get("outputs", {})
-    for name, output in outputs.items():
-        value = str(output.get("value", ""))
-        is_sensitive = output.get("sensitive", False)
-        for kw in SENSITIVE_KEYWORDS:
-            if kw in name.lower() or kw in value.lower():
-                if not is_sensitive:
-                    analysis["sensitive_outputs"].append({
-                        "output_name": name,
-                        "reason": f"name/value contains '{kw}'",
+            # Sensitive attributes
+            for k, v in attrs.items():
+                if is_sensitive_value(k, v):
+                    results["sensitive_attrs"].append({
+                        "resource": addr, "attribute": k,
+                        "hint": "value looks like a secret",
                     })
-                break
 
-    # Serial and version
-    analysis["state_version"] = state.get("version", "unknown")
-    analysis["serial"] = state.get("serial", "unknown")
-    analysis["terraform_version"] = state.get("terraform_version", "unknown")
-    analysis["backend"] = state.get("backend", {}).get("type", "local")
+            # Empty / null attributes (incomplete provisioning)
+            empty = [k for k, v in attrs.items()
+                     if v is None or v == "" or v == [] or v == {}
+                     and k not in ("tags", "tags_all", "id")]
+            if len(empty) > 3:
+                results["empty_attrs"].append({
+                    "resource": addr,
+                    "empty_fields": empty[:10],
+                    "hint": "many null attrs may indicate incomplete provisioning",
+                })
 
-    return analysis
+            # Age estimation
+            age = estimate_age_days(attrs)
+            if age is not None and age > 90:
+                results["stale_resources"].append({
+                    "resource": addr, "age_days": age,
+                })
+
+    # Duplicate names
+    for name, addrs in name_map.items():
+        if len(addrs) > 1:
+            results["duplicate_names"].append({
+                "name": name, "resources": addrs,
+            })
+
+    # Sensitive outputs
+    for out_name, output in state.get("outputs", {}).items():
+        val = str(output.get("value", ""))
+        sensitive = output.get("sensitive", False)
+        if not sensitive and any(kw in out_name.lower() for kw in SENSITIVE_KEYWORDS):
+            results["sensitive_outputs"].append({
+                "output": out_name,
+                "fix": f'output "{out_name}" {{ value = ... sensitive = true }}',
+            })
+
+    results["resource_type_counts"] = dict(results["resource_type_counts"])
+    return results
 
 
-def build_summary(state_path: str, analysis: dict) -> str:
+def build_summary(path: str, r: dict) -> str:
     lines = [
-        f"State file: {state_path}",
-        f"Terraform version: {analysis['terraform_version']}",
-        f"Serial: {analysis['serial']} | Backend: {analysis['backend']}",
-        f"Total resources: {analysis['total_resources']}",
-        "",
+        f"State file: {path}",
+        f"Terraform: {r['state_meta']['tf_version']} | Serial: {r['state_meta']['serial']} | Backend: {r['state_meta']['backend']}",
+        f"Total resources: {r['total']}\n",
         "Resource type distribution:",
     ]
-    for rtype, count in sorted(analysis["resource_types"].items(),
-                                key=lambda x: -x[1])[:20]:
-        lines.append(f"  {rtype}: {count}")
+    for t, cnt in sorted(r["resource_type_counts"].items(), key=lambda x: -x[1])[:15]:
+        lines.append(f"  {t}: {cnt}")
 
-    if analysis["missing_tags"]:
-        lines.append(f"\nResources missing tags ({len(analysis['missing_tags'])}):")
-        for m in analysis["missing_tags"][:20]:
-            lines.append(f"  {m['resource']}: missing {m['missing_tags']}")
+    if r["duplicate_names"]:
+        lines.append(f"\n{RED}Duplicate resource names ({len(r['duplicate_names'])}){RESET}:")
+        for d in r["duplicate_names"]:
+            lines.append(f"  '{d['name']}' used by: {d['resources']}")
 
-    if analysis["sensitive_outputs"]:
-        lines.append(f"\nPotentially sensitive outputs ({len(analysis['sensitive_outputs'])}):")
-        for o in analysis["sensitive_outputs"]:
-            lines.append(f"  output.{o['output_name']}: {o['reason']}")
+    if r["sensitive_attrs"]:
+        lines.append(f"\n{RED}Sensitive attributes in state ({len(r['sensitive_attrs'])}){RESET}:")
+        for s in r["sensitive_attrs"][:10]:
+            lines.append(f"  {s['resource']}.{s['attribute']}")
+
+    if r["sensitive_outputs"]:
+        lines.append(f"\n{YELLOW}Sensitive outputs not marked sensitive ({len(r['sensitive_outputs'])}){RESET}:")
+        for o in r["sensitive_outputs"]:
+            lines.append(f"  output.{o['output']} → {o['fix']}")
+
+    if r["missing_tags"]:
+        lines.append(f"\nMissing tags ({len(r['missing_tags'])} resources):")
+        for m in r["missing_tags"][:10]:
+            lines.append(f"  {m['resource']}: missing {m['missing']}")
+
+    if r["stale_resources"]:
+        lines.append(f"\nStale resources >90 days ({len(r['stale_resources'])}):")
+        for s in r["stale_resources"][:10]:
+            lines.append(f"  {s['resource']}: {s['age_days']} days old")
+
+    if r["empty_attrs"]:
+        lines.append(f"\nResources with many null/empty attrs ({len(r['empty_attrs'])}):")
+        for e in r["empty_attrs"][:5]:
+            lines.append(f"  {e['resource']}: {e['hint']}")
 
     return "\n".join(lines)
 
 
-def build_report(summary: str, analysis_result: dict, ai_analysis: str) -> str:
-    return "\n".join([
-        "# Terraform State Analysis",
-        f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
-        "",
-        "## State Summary",
-        "```",
-        summary,
-        "```",
-        "",
-        "## AI Analysis & Cleanup Plan",
-        "",
-        ai_analysis,
-    ])
-
-
 def main():
+    start = time.time()
     parser = argparse.ArgumentParser(description="Terraform State Analyzer")
-    parser.add_argument("--state", default="terraform.tfstate",
-                        help="Path to terraform.tfstate (default: ./terraform.tfstate)")
+    parser.add_argument("--state", default="terraform.tfstate")
+    parser.add_argument("--filter", help="Only analyze this resource type (e.g. aws_instance)")
     parser.add_argument("--output", help="Save report (.md or .html)")
     args = parser.parse_args()
 
-    print("[*] Terraform State Analyzer")
-    print(f"[*] Reading state file: {args.state}\n")
+    print(f"\n{BOLD}[*] Terraform State Analyzer{RESET}")
+    check_terraform_binary()  # advisory only
 
-    print("[1/3] Parsing state file...")
+    log.info("Reading state file: %s", args.state)
     state = parse_state(args.state)
 
-    print("[2/3] Analyzing resources, tags, and outputs...")
-    analysis_result = analyze_resources(state)
-    summary = build_summary(args.state, analysis_result)
-    print(f"      Resources: {analysis_result['total_resources']}")
-    print(f"      Missing tags: {len(analysis_result['missing_tags'])}")
-    print(f"      Sensitive outputs: {len(analysis_result['sensitive_outputs'])}")
+    log.info("Analyzing resources%s...",
+             f" (filter: {args.filter})" if args.filter else "")
+    results = analyze_state(state, args.filter)
 
-    print("[3/3] Running AI state analysis...")
-    ai_analysis = ask_groq(SYSTEM_PROMPT, summary, max_tokens=2048)
+    summary = build_summary(args.state, results)
+    print("\n" + summary)
 
-    report = build_report(summary, analysis_result, ai_analysis)
+    log.info("Running AI state analysis...")
+    analysis = ask_groq(SYSTEM_PROMPT, summary, max_tokens=2048)
+
+    elapsed = time.time() - start
+    report = "\n".join([
+        "# Terraform State Analysis",
+        f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+        f"Analysis time: {elapsed:.1f}s",
+        "", "## State Summary", "```", summary, "```",
+        "", "## AI Analysis & Cleanup Plan", "", analysis,
+    ])
+
     print("\n" + "=" * 60)
     print(report)
+    log.info("Completed in %.1fs", elapsed)
 
     if args.output:
         if args.output.endswith(".html"):
             Path(args.output).write_text(f"<html><body><pre>{report}</pre></body></html>")
         else:
             Path(args.output).write_text(report)
-        print(f"\n[+] Report saved to {args.output}")
+        log.info("Report saved to %s", args.output)
 
 
 if __name__ == "__main__":
