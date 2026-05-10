@@ -1,57 +1,30 @@
 # M4 — Anomaly Detector
 
-Fetches metrics from Prometheus, CloudWatch, or a custom JSON file. Calculates baseline (hours 24–48 ago) vs recent (last 6 hours) using standard deviation. Flags metrics with >2σ deviation and uses AI to explain urgency.
+Fetches metrics from Prometheus, CloudWatch, or a custom JSON file. Calculates baseline vs recent using standard deviation. Flags metrics above a configurable z-score threshold with ASCII sparklines, color-coded urgency, and AI-powered investigation steps.
 
 ## Architecture
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│                Anomaly Detector                          │
+│           Anomaly Detector                               │
 │                                                          │
-│  --source prometheus ──► query Prometheus API            │
-│  --source cloudwatch ──► boto3 CloudWatch metrics        │
-│  --source custom ──────► read JSON metrics file          │
+│  --source prometheus/cloudwatch/custom                   │
+│  --threshold ──► z-score cutoff (default: 2.0)          │
 │       │                                                  │
 │       ▼                                                  │
-│  For each metric:                                        │
-│    baseline = hours [24h ago → 6h ago]                   │
-│    recent   = hours [6h ago → now]                       │
-│    z_score  = |recent_mean - baseline_mean| / baseline_σ │
-│    flag if z_score >= 2.0                                │
+│  validate_prometheus_url() ──► warn if unreachable       │
+│  fetch metrics ──► baseline (hours 24–48h) + recent (6h) │
 │       │                                                  │
 │       ▼                                                  │
-│  Groq LLaMA 3.3-70b ──► WATCH / INVESTIGATE / ACT NOW   │
+│  detect_anomalies():                                     │
+│    z_score = |recent_mean - baseline_mean| / std_dev     │
+│    sparkline() ──► ASCII trend of recent values          │
+│  --top N ──► show only top N by z-score                  │
+│       │                                                  │
+│       ▼                                                  │
+│  Color output: RED=ACT NOW, YELLOW=INVESTIGATE, GREEN=WATCH│
+│  Groq LLaMA 3.3-70b ──► urgency + investigation steps   │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Custom Metrics File Format
-
-```json
-{
-  "http_request_duration_p99": {
-    "baseline": [0.12, 0.13, 0.11, 0.14, 0.12],
-    "recent": [0.45, 0.52, 0.48, 0.61]
-  },
-  "error_rate": {
-    "baseline": [0.001, 0.002, 0.001],
-    "recent": [0.087, 0.091]
-  }
-}
-```
-
-## Example Output
-
-```
-Anomalies detected: 2
-
-- http_request_duration_p99: increased by 280% (z-score: 4.2)
-- error_rate: increased by 4250% (z-score: 8.7)
-
-AI ANALYSIS:
-error_rate — ACT NOW
-  What: Error rate jumped from 0.1% to 8.7% in the last 6 hours.
-  This is a strong leading indicator of service degradation or a broken deploy.
-  Investigate: Check recent deployments and database connection pool health.
 ```
 
 ## Setup
@@ -64,15 +37,67 @@ pip install -r ../../shared/requirements.txt
 ## Usage
 
 ```bash
-# Custom metrics file
+# Custom metrics JSON file
 python main.py --source custom --metrics-file metrics.json
 
+# Custom threshold (stricter: 3σ)
+python main.py --source custom --metrics-file metrics.json --threshold 3.0
+
+# Top 5 anomalies only
+python main.py --source custom --metrics-file metrics.json --top 5
+
 # Prometheus
-python main.py --source prometheus --metrics "http_request_duration_seconds,up"
+python main.py --source prometheus \
+  --metrics "http_request_duration_seconds,process_cpu_seconds_total" \
+  --hours 48
 
 # CloudWatch
-python main.py --source cloudwatch --hours 48
+python main.py --source cloudwatch --hours 24
 
 # Save report
 python main.py --source custom --metrics-file metrics.json --output anomaly-report.md
 ```
+
+## Custom Metrics JSON Format
+
+```json
+{
+  "http_latency_ms": {
+    "baseline": [120, 118, 122, 119, 121],
+    "recent":   [340, 380, 420, 310, 390]
+  },
+  "error_rate": {
+    "baseline": [0.01, 0.02, 0.01, 0.015],
+    "recent":   [0.08, 0.12, 0.09, 0.11]
+  }
+}
+```
+
+## Flags
+
+| Flag | Description |
+|---|---|
+| `--source` | `prometheus`, `cloudwatch`, or `custom` (default: `custom`) |
+| `--metrics` | Prometheus PromQL queries (comma-separated) |
+| `--metrics-file` | Custom metrics JSON file |
+| `--hours` | Baseline lookback hours (default: `24`) |
+| `--threshold` | Z-score threshold to flag anomaly (default: `2.0`) |
+| `--top` | Limit to top N anomalies by z-score |
+| `--output` | Save report as `.md` or `.html` |
+
+## Urgency Levels
+
+| Urgency | Meaning | Color |
+|---|---|---|
+| ACT NOW | Immediate action required | RED |
+| INVESTIGATE | Look into this within the hour | YELLOW |
+| WATCH | Monitor but no action yet | GREEN |
+
+## What's New
+
+- **`--threshold` flag**: configurable z-score cutoff (default: 2.0)
+- **`--top N` flag**: show only top N anomalies by severity
+- **ASCII sparklines**: trend visualization of recent metric values
+- **Color-coded urgency**: RED=ACT NOW, YELLOW=INVESTIGATE, GREEN=WATCH
+- **`validate_prometheus_url()`**: checks reachability at startup
+- **Execution time** shown at end

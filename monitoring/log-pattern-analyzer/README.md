@@ -1,48 +1,30 @@
 # M2 — Log Pattern Analyzer
 
-Reads local log files or CloudWatch logs, processes them in 200-line batches, extracts recurring error patterns across all batches, and produces a ranked pattern report with root cause suggestions.
+Reads local log files or CloudWatch logs, processes them in 200-line batches, extracts recurring error patterns across all batches, deduplicates by pattern name, and produces a ranked, severity-colored pattern report.
 
 ## Architecture
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│              Log Pattern Analyzer                        │
+│           Log Pattern Analyzer                           │
 │                                                          │
-│  --file app.log  OR  --cloudwatch-group /ecs/my-svc      │
+│  --file OR --cloudwatch-group                            │
+│  --tail N ──► limit to last N lines                      │
 │       │                                                  │
 │       ▼                                                  │
-│  Chunk into 200-line batches                             │
+│  Split into 200-line batches (cap: 20 batches)           │
 │       │                                                  │
 │       ▼                                                  │
-│  Per batch: Groq LLaMA 3.3-70b ──► pattern extraction   │
-│    "PATTERN | COUNT | CATEGORY | ROOT_CAUSE"            │
+│  Per batch:                                              │
+│    Groq LLaMA 3.3-70b ──► PATTERN | COUNT | CAT | SEV   │
+│    deduplication ──► skip seen pattern names             │
 │       │                                                  │
 │       ▼                                                  │
-│  Consolidation pass: merge similar patterns,             │
-│  rank by frequency and severity                          │
-│       │                                                  │
-│       ▼                                                  │
-│  Final ranked report with investigation steps            │
+│  Consolidate all batches ──► merged + ranked report      │
+│  --min-severity ──► filter below threshold               │
+│  Color-coded output: RED=CRITICAL, YELLOW=HIGH           │
+│  Severity bar chart summary                              │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Example Output
-
-```
-## Pattern Analysis
-
-PATTERN 1 — HIGH (estimated 847 occurrences)
-Name: Database Connection Timeout
-Root Cause: Connection pool exhausted, likely due to slow queries or connection leak
-Sample: "ERROR: could not connect to server: Connection refused (0.0.0.0:5432)"
-Investigate:
-  1. Check RDS CloudWatch: DatabaseConnections metric
-  2. Run: SHOW processlist; on the database
-  3. Check for long-running queries: SELECT * FROM pg_stat_activity WHERE state='active'
-
-PATTERN 2 — MEDIUM (estimated 234 occurrences)
-Name: Cache Miss Storm
-...
 ```
 
 ## Setup
@@ -55,21 +37,55 @@ pip install -r ../../shared/requirements.txt
 ## Usage
 
 ```bash
-# Local log file
-python main.py --file /var/log/app/application.log
+# Analyze local log file
+python main.py --file /var/log/app/error.log
 
-# CloudWatch (last 24 hours)
-python main.py --cloudwatch-group /ecs/payment-service --hours 24
+# Only last 1000 lines
+python main.py --file app.log --tail 1000
+
+# Filter to HIGH and above
+python main.py --file app.log --min-severity HIGH
+
+# CloudWatch
+python main.py --cloudwatch-group /aws/lambda/my-function --hours 6
 
 # Save report
-python main.py --file app.log --output pattern-report.md
+python main.py --file app.log --output log-report.md
 ```
 
-## Required Environment Variables
+## Flags
 
-| Variable | Description |
+| Flag | Description |
 |---|---|
-| `GROQ_API_KEY` | Groq API key |
-| `AWS_REGION` | AWS region (CloudWatch only) |
-| `AWS_ACCESS_KEY_ID` | AWS credentials (CloudWatch only) |
-| `AWS_SECRET_ACCESS_KEY` | AWS credentials (CloudWatch only) |
+| `--file` | Path to local log file |
+| `--cloudwatch-group` | CloudWatch log group name |
+| `--hours` | Lookback hours for CloudWatch (default: `24`) |
+| `--tail` | Only analyze last N lines of log file |
+| `--min-severity` | Show only `CRITICAL` / `HIGH` / `MEDIUM` / `LOW` and above |
+| `--output` | Save report as `.md` or `.html` |
+
+## Pattern Format
+
+Each batch produces patterns in the format:
+```
+PATTERN_NAME | COUNT | CATEGORY | SEVERITY | ROOT_CAUSE_HINT
+```
+
+The consolidation step merges similar patterns and produces:
+```
+[SEVERITY] PATTERN_NAME
+  Frequency: X occurrences
+  Root cause: ...
+  Investigate: ...
+  Example: ...
+```
+
+## What's New
+
+- **Severity field per pattern**: `CRITICAL / HIGH / MEDIUM / LOW` in batch prompts
+- **`--min-severity` flag**: filter output below threshold
+- **Pattern deduplication**: skip already-seen pattern names across batches
+- **`--tail N` flag**: limit analysis to last N lines of a file
+- **Color-coded output**: RED=CRITICAL, YELLOW=HIGH, CYAN=MEDIUM
+- **Severity bar chart** at end of output
+- **Execution time** shown at end
