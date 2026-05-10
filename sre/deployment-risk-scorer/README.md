@@ -1,6 +1,6 @@
 # S3 — Deployment Risk Scorer
 
-Scores deployment risk LOW/MEDIUM/HIGH/CRITICAL based on service, change type, environment, and last incident. Generates a tailored pre-deployment checklist, specific failure modes, and rollback trigger conditions.
+Scores deployment risk LOW/MEDIUM/HIGH/CRITICAL based on service, change type, environment, and last incident. Shows a color-coded risk banner with visual bar, blocks CRITICAL/HIGH production deployments without `--confirm-high-risk`.
 
 ## Architecture
 
@@ -8,51 +8,26 @@ Scores deployment risk LOW/MEDIUM/HIGH/CRITICAL based on service, change type, e
 ┌──────────────────────────────────────────────────────────┐
 │           Deployment Risk Scorer                         │
 │                                                          │
-│  --service, --change-type, --env, --last-incident        │
-│        OR interactive prompts                            │
+│  --service + --change-type + --env                       │
+│    OR interactive mode if no flags                       │
 │       │                                                  │
 │       ▼                                                  │
-│  Automatic risk factor injection:                        │
-│    - production env → elevated baseline risk             │
-│    - db-migration → irreversibility warning              │
-│    - dependency-update → breaking change risk            │
+│  get_extra_risk_factors() ──► auto-detect risk factors   │
+│    production env, db-migration, infra-change, etc.      │
 │       │                                                  │
 │       ▼                                                  │
-│  Groq LLaMA 3.3-70b (senior SRE persona):               │
+│  Groq LLaMA 3.3-70b ──► 6-section risk report:          │
 │    - Risk Score (LOW/MEDIUM/HIGH/CRITICAL)               │
 │    - Pre-Deployment Checklist                            │
-│    - Failure Modes                                       │
+│    - Failure Modes (3-5)                                 │
 │    - Go / No-Go Criteria                                 │
 │    - Rollback Trigger Conditions                         │
 │    - Rollback Procedure                                  │
+│       │                                                  │
+│       ▼                                                  │
+│  parse_risk_level() ──► color-coded banner + visual bar  │
+│  --confirm-high-risk ──► gate for CRITICAL/HIGH in prod  │
 └──────────────────────────────────────────────────────────┘
-```
-
-## Example Output
-
-```
-# Deployment Risk Report: payment-service
-Change Type: db-migration
-Environment: production
-
-## Risk Score
-CRITICAL
-
-Justification:
-1. Database migrations are often irreversible — schema changes cannot be easily undone
-2. Production environment means any failure directly impacts customers
-3. Last incident 3 days ago on this service — system may still be fragile
-
-## Go / No-Go Criteria
-GO if:
-  ✓ Migration tested on staging with production data snapshot
-  ✓ Rollback migration script tested and verified
-  ✓ DBA has reviewed the migration plan
-
-NO-GO if:
-  ✗ Staging migration took >30 seconds (risk of lock timeout)
-  ✗ Less than 2 engineers on standby
-  ✗ Any active incidents in the past 24 hours
 ```
 
 ## Setup
@@ -65,23 +40,52 @@ pip install -r ../../shared/requirements.txt
 ## Usage
 
 ```bash
-# With flags
-python main.py --service payment-service --change-type db-migration --env production
+# Score a code deploy
+python main.py --service payment-service \
+  --change-type code-deploy \
+  --env production \
+  --description "Add retry logic to Stripe API calls"
 
-# Interactive
+# DB migration (high risk)
+python main.py --service user-service \
+  --change-type db-migration \
+  --env production \
+  --last-incident "OOM during migration 2024-11-01" \
+  --confirm-high-risk
+
+# Interactive mode
 python main.py
 
 # Save report
-python main.py --service api --change-type code-deploy --env production --output risk.md
+python main.py --service api --change-type infra-change --output risk-report.md
 ```
 
-## Change Types
+## Flags
 
-| Type | Description |
+| Flag | Description |
 |---|---|
-| `code-deploy` | Application code deployment |
-| `db-migration` | Database schema or data migration |
-| `config-change` | Environment/configuration update |
-| `infra-change` | Infrastructure modification (Terraform) |
-| `dependency-update` | Library or dependency version update |
-| `rollback` | Rolling back a previous deployment |
+| `--service` | Service being deployed |
+| `--change-type` | `code-deploy`, `db-migration`, `config-change`, `infra-change`, `dependency-update`, `rollback` |
+| `--env` | Target environment (default: `production`) |
+| `--last-incident` | Last incident on this service |
+| `--description` | Brief description of this deployment |
+| `--confirm-high-risk` | Required for CRITICAL/HIGH in production |
+| `--output` | Save report as `.md` or `.html` |
+
+## Risk Levels
+
+| Level | Visual | Action |
+|---|---|---|
+| LOW | `██░░░░░░░░` GREEN | Proceed with normal checks |
+| MEDIUM | `█████░░░░░` YELLOW | Extra review recommended |
+| HIGH | `███████░░░` RED | Team review required |
+| CRITICAL | `██████████` RED | Blocked without `--confirm-high-risk` |
+
+## What's New
+
+- **Color-coded risk banner**: visual bar shows risk level at a glance
+- **`--confirm-high-risk` flag**: blocks CRITICAL/HIGH production deployments by default
+- **`parse_risk_level()`**: extracts risk from AI report for banner display
+- **Automatic risk factors**: production env, db-migration, infra-change detected
+- **`logging` module** replacing bare print statements
+- **Execution time** shown at end

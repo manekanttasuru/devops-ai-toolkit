@@ -5,7 +5,9 @@ including hypotheses, steady state, experiments, blast radius, and rollback.
 """
 
 import argparse
+import logging
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -15,6 +17,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from shared.llm_client import ask_groq
 
 load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
+                    datefmt="%H:%M:%S")
+log = logging.getLogger(__name__)
+
+RED = "\033[91m"
+YELLOW = "\033[93m"
+GREEN = "\033[92m"
+CYAN = "\033[96m"
+RESET = "\033[0m"
+
+BLAST_RADIUS_COLOR = {"CRITICAL": RED, "HIGH": YELLOW, "MEDIUM": CYAN, "LOW": GREEN}
+
+SAFETY_CHECKLIST = [
+    "Incident response team is on standby",
+    "Rollback procedure reviewed and tested",
+    "Monitoring dashboards open and baselines recorded",
+    "Feature flags set to limit blast radius",
+    "Customer communication plan ready if needed",
+    "Experiment approved by service owner",
+]
 
 SYSTEM_PROMPT = """You are a senior chaos engineering specialist with deep experience in distributed systems.
 Generate a realistic, production-safe chaos experiment plan.
@@ -39,6 +61,7 @@ For each experiment:
 - Duration and magnitude
 - Expected outcome
 - Abort condition
+- Blast Radius: LOW / MEDIUM / HIGH / CRITICAL
 
 ## 4. Outcomes Tracking Table
 | Experiment | Hypothesis | Expected | Actual | Pass/Fail |
@@ -55,6 +78,7 @@ Hard limits that must not be crossed during experiments.
 
 Be specific to the service and dependencies provided.
 Use real tooling commands (chaos-mesh YAML, aws fis start-experiment, toxiproxy commands).
+Scale the number of experiments to match the requested count.
 """
 
 
@@ -64,14 +88,30 @@ def get_inputs_interactive() -> dict:
     deps = input("Dependencies (comma-separated, e.g. postgres,redis,payment-api): ").strip()
     env = input("Environment [staging]: ").strip() or "staging"
     focus = input("Focus area (optional: network/compute/data): ").strip() or ""
-    return {"service": service, "dependencies": deps, "env": env, "focus": focus}
+    experiments = input("Number of experiments [3]: ").strip() or "3"
+    return {
+        "service": service,
+        "dependencies": deps,
+        "env": env,
+        "focus": focus,
+        "experiments": experiments,
+    }
+
+
+def print_safety_checklist(env: str):
+    """Print safety checklist before generating plan."""
+    color = RED if env in ("production", "prod") else YELLOW
+    print(f"\n{color}PRE-EXPERIMENT SAFETY CHECKLIST:{RESET}")
+    for i, item in enumerate(SAFETY_CHECKLIST, 1):
+        print(f"  [ ] {i}. {item}")
+    print()
 
 
 def generate_plan(service: str, dependencies: str, env: str,
-                  focus: str, confirm_prod: bool) -> str:
+                  focus: str, confirm_prod: bool, experiments: int) -> str:
     if env in ("production", "prod") and not confirm_prod:
         print("\n" + "=" * 60)
-        print("  *** WARNING: PRODUCTION CHAOS EXPERIMENTS ***")
+        print(f"  {RED}*** WARNING: PRODUCTION CHAOS EXPERIMENTS ***{RESET}")
         print("  You must pass --confirm-production to run in production.")
         print("  Run in staging first. Production chaos requires:")
         print("  - Full incident response team on standby")
@@ -86,16 +126,18 @@ def generate_plan(service: str, dependencies: str, env: str,
 Environment: {env}
 Dependencies: {', '.join(dep_list) if dep_list else 'none specified'}
 Focus Area: {focus or 'all areas'}
+Number of experiments: {experiments}
 Plan Date: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}
 
 Generate a complete chaos experiment plan for this service.
-Prioritize high-impact, low-risk experiments first.
+Include exactly {experiments} experiments ordered from lowest to highest blast radius.
 Include experiments for each dependency listed.
 """
     return ask_groq(SYSTEM_PROMPT, user_msg, max_tokens=2048)
 
 
 def main():
+    t0 = time.time()
     parser = argparse.ArgumentParser(description="Chaos Engineering Planner")
     parser.add_argument("--service", help="Service to test")
     parser.add_argument("--dependencies", help="Comma-separated list of dependencies")
@@ -104,6 +146,8 @@ def main():
     parser.add_argument("--focus",
                         choices=["network", "compute", "data"],
                         help="Focus area for experiments")
+    parser.add_argument("--experiments", type=int, default=3,
+                        help="Number of experiments to generate (default: 3)")
     parser.add_argument("--confirm-production", action="store_true",
                         help="Required to proceed with --env production")
     parser.add_argument("--output", help="Save experiment plan (.md or .html)")
@@ -112,9 +156,9 @@ def main():
     print("[*] Chaos Engineering Planner\n")
 
     if args.env in ("production", "prod"):
-        print("!" * 60)
-        print("  PRODUCTION CHAOS EXPERIMENTS — PROCEED WITH EXTREME CAUTION")
-        print("!" * 60)
+        print(f"{'!' * 60}")
+        print(f"  {RED}PRODUCTION CHAOS EXPERIMENTS — PROCEED WITH EXTREME CAUTION{RESET}")
+        print(f"{'!' * 60}")
 
     if args.service and args.dependencies:
         inputs = {
@@ -122,28 +166,37 @@ def main():
             "dependencies": args.dependencies,
             "env": args.env,
             "focus": args.focus or "",
+            "experiments": str(args.experiments),
         }
     else:
         inputs = get_inputs_interactive()
 
-    print(f"\n[*] Generating chaos experiment plan for {inputs['service']} ({inputs['env']})...")
+    print_safety_checklist(inputs["env"])
+
+    log.info("Generating %s-experiment chaos plan for %s (%s)...",
+             inputs.get("experiments", 3), inputs["service"], inputs["env"])
+
     plan = generate_plan(
         service=inputs["service"],
         dependencies=inputs["dependencies"],
         env=inputs["env"],
         focus=inputs["focus"],
         confirm_prod=args.confirm_production,
+        experiments=int(inputs.get("experiments", 3)),
     )
 
+    color = RED if inputs["env"] in ("production", "prod") else YELLOW
     header = "\n".join([
         f"# Chaos Experiment Plan: {inputs['service']}",
         f"Environment: {inputs['env']}",
         f"Dependencies: {inputs['dependencies']}",
+        f"Experiments: {inputs.get('experiments', 3)}",
+        f"Focus: {inputs.get('focus') or 'all areas'}",
         f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
         "",
-        "> **SAFETY NOTE**: Always run chaos experiments in staging first.",
-        "> Have rollback procedures ready before starting any experiment.",
-        "> Monitor steady-state metrics throughout.",
+        f"> **SAFETY NOTE**: Always run chaos experiments in staging first.",
+        f"> Have rollback procedures ready before starting any experiment.",
+        f"> Monitor steady-state metrics throughout.",
         "",
         "---",
         "",
@@ -161,7 +214,10 @@ def main():
             )
         else:
             Path(args.output).write_text(full_plan)
-        print(f"\n[+] Chaos plan saved to {args.output}")
+        log.info("Chaos plan saved to %s", args.output)
+
+    elapsed = time.time() - t0
+    print(f"\n    Execution time: {elapsed:.1f}s")
 
 
 if __name__ == "__main__":

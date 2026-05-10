@@ -5,8 +5,10 @@ active concerns, and recommended first actions for the incoming engineer.
 """
 
 import argparse
+import logging
 import os
 import sys
+import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -17,6 +19,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from shared.llm_client import ask_groq
 
 load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
+                    datefmt="%H:%M:%S")
+log = logging.getLogger(__name__)
+
+RED = "\033[91m"
+YELLOW = "\033[93m"
+GREEN = "\033[92m"
+CYAN = "\033[96m"
+RESET = "\033[0m"
+
+ALARM_STATE_COLOR = {"ALARM": RED, "INSUFFICIENT_DATA": YELLOW, "OK": GREEN}
 
 SYSTEM_PROMPT = """You are a senior SRE writing a thorough, professional on-call handoff brief.
 Given the provided information, produce a clean handoff document with these sections:
@@ -43,7 +56,7 @@ Be specific and actionable. Avoid vague statements.
 """
 
 
-def fetch_cloudwatch_alarms(region: str) -> list[dict]:
+def fetch_cloudwatch_alarms(region: str) -> list:
     """Fetch all CloudWatch alarms currently in ALARM state."""
     try:
         cw = boto3.client("cloudwatch", region_name=region)
@@ -56,39 +69,44 @@ def fetch_cloudwatch_alarms(region: str) -> list[dict]:
                 "metric": alarm.get("MetricName", ""),
                 "threshold": alarm.get("Threshold", ""),
                 "updated": str(alarm.get("StateUpdatedTimestamp", "")),
+                "state": alarm.get("StateValue", "ALARM"),
             })
         return alarms
     except Exception as e:
-        print(f"[WARN] Could not fetch CloudWatch alarms: {e}")
+        log.warning("Could not fetch CloudWatch alarms: %s", e)
         return []
 
 
-def get_inputs_interactive(active_alarms: list[dict]) -> dict:
+def print_alarms(active_alarms: list):
+    """Print color-coded alarm list."""
+    if not active_alarms:
+        print(f"  {GREEN}No active alarms{RESET}")
+        return
+    for a in active_alarms:
+        color = ALARM_STATE_COLOR.get(a.get("state", "ALARM"), RED)
+        print(f"  {color}[{a['state']}]{RESET} {a['name']}")
+        if a.get("reason"):
+            print(f"           {a['reason'][:90]}")
+
+
+def get_inputs_interactive(active_alarms: list) -> dict:
     print("\n[*] On-Call Handoff Generator — Interactive Mode")
     print("[*] Fill in what you know. Press Enter to skip.\n")
 
-    deployments = input(
-        "Recent deployments in last 24h (service/version/time): "
-    ).strip()
-
-    open_incidents = input(
-        "Open incidents or active pages: "
-    ).strip()
-
-    known_issues = input(
-        "Known issues or degraded services: "
-    ).strip()
-
-    context = input(
-        "Other context the incoming engineer needs: "
-    ).strip()
+    team = input("Incoming team/engineer name: ").strip()
+    shift_start = input("Shift start time (e.g. 18:00 UTC) [now]: ").strip()
+    deployments = input("Recent deployments in last 24h (service/version/time): ").strip()
+    open_incidents = input("Open incidents or active pages: ").strip()
+    known_issues = input("Known issues or degraded services: ").strip()
+    context = input("Other context the incoming engineer needs: ").strip()
 
     if active_alarms:
         print(f"\n[*] Auto-fetched {len(active_alarms)} active CloudWatch alarm(s):")
-        for a in active_alarms:
-            print(f"    [{a['name']}] {a['reason'][:80]}")
+        print_alarms(active_alarms)
 
     return {
+        "team": team,
+        "shift_start": shift_start or datetime.utcnow().strftime("%H:%M UTC"),
         "deployments": deployments,
         "open_incidents": open_incidents,
         "known_issues": known_issues,
@@ -100,13 +118,19 @@ def get_inputs_interactive(active_alarms: list[dict]) -> dict:
 def build_handoff_context(inputs: dict) -> str:
     lines = [
         f"Handoff time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
-        "",
     ]
+
+    if inputs.get("team"):
+        lines.append(f"Incoming engineer/team: {inputs['team']}")
+    if inputs.get("shift_start"):
+        lines.append(f"Shift start: {inputs['shift_start']}")
+
+    lines.append("")
 
     if inputs.get("active_alarms"):
         lines.append(f"ACTIVE ALARMS ({len(inputs['active_alarms'])}):")
         for a in inputs["active_alarms"]:
-            lines.append(f"  [{a['name']}] {a['reason'][:100]}")
+            lines.append(f"  [{a.get('state', 'ALARM')}] {a['name']}: {a['reason'][:100]}")
         lines.append("")
 
     if inputs.get("deployments"):
@@ -125,9 +149,12 @@ def build_handoff_context(inputs: dict) -> str:
 
 
 def main():
+    t0 = time.time()
     parser = argparse.ArgumentParser(description="On-Call Handoff Generator")
     parser.add_argument("--cloudwatch", action="store_true",
                         help="Auto-fetch active CloudWatch alarms")
+    parser.add_argument("--team", help="Incoming engineer or team name")
+    parser.add_argument("--shift-start", help="Shift start time (e.g. '18:00 UTC')")
     parser.add_argument("--deployments", help="Recent deployments")
     parser.add_argument("--incidents", help="Open incidents")
     parser.add_argument("--known-issues", help="Known issues")
@@ -140,12 +167,16 @@ def main():
     active_alarms = []
     if args.cloudwatch:
         region = os.getenv("AWS_REGION", "us-east-1")
-        print(f"[*] Fetching active CloudWatch alarms from {region}...")
+        log.info("Fetching active CloudWatch alarms from %s...", region)
         active_alarms = fetch_cloudwatch_alarms(region)
-        print(f"    Found {len(active_alarms)} alarm(s) in ALARM state")
+        log.info("Found %d alarm(s) in ALARM state", len(active_alarms))
+        print_alarms(active_alarms)
+        print()
 
-    if args.deployments or args.incidents or args.known_issues or args.context:
+    if args.deployments or args.incidents or args.known_issues or args.context or args.team:
         inputs = {
+            "team": args.team or "",
+            "shift_start": args.shift_start or datetime.utcnow().strftime("%H:%M UTC"),
             "deployments": args.deployments or "",
             "open_incidents": args.incidents or "",
             "known_issues": args.known_issues or "",
@@ -155,17 +186,20 @@ def main():
     else:
         inputs = get_inputs_interactive(active_alarms)
 
-    print("\n[*] Generating handoff document...")
+    log.info("Generating handoff document...")
     context_text = build_handoff_context(inputs)
     handoff = ask_groq(SYSTEM_PROMPT, context_text, max_tokens=2048)
 
-    header = "\n".join([
+    team_line = f"To: {inputs['team']}" if inputs.get("team") else ""
+    header = "\n".join(filter(None, [
         "# On-Call Handoff Brief",
         f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+        team_line,
+        f"Shift start: {inputs.get('shift_start', '')}",
         "",
         "---",
         "",
-    ])
+    ]))
 
     full_doc = header + handoff
 
@@ -179,7 +213,10 @@ def main():
             )
         else:
             Path(args.output).write_text(full_doc)
-        print(f"\n[+] Handoff saved to {args.output}")
+        log.info("Handoff saved to %s", args.output)
+
+    elapsed = time.time() - t0
+    print(f"\n    Execution time: {elapsed:.1f}s")
 
 
 if __name__ == "__main__":
